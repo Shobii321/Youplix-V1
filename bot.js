@@ -755,6 +755,13 @@ async function startBot() {
                     const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
+                        if (result.fileSize > 2000 * 1024 * 1024) {
+                            await sock.sendMessage(from, {
+                                text: `⚠️ *File Size (${formatBytes(result.fileSize)}) WhatsApp Document Limit (2GB) se zyada hai!*\nWhatsApp 2GB se badi video document upload allow nahi karta.\nBaraye meherbani choti quality (jaise 720p ya 480p) muntakhib karein jo 2GB se kam ho.`
+                            }, { quoted: msg });
+                            return;
+                        }
+
                         await sock.sendMessage(from, {
                             text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`
                         }, { quoted: msg });
@@ -1892,16 +1899,9 @@ ${streamInfo.streamUrl}
                     const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
 
                     if (!streamRes.success || streamRes.streams.length === 0) {
-                        // Fallback to sending poster and details
+                        // Clean text fallback without poster
                         const cleanMovieCaption = cleanCaption(metaRes.caption, config.customFooter, config.blockedList);
-                        if (metaRes.posterUrl) {
-                            await sock.sendMessage(from, {
-                                image: { url: metaRes.posterUrl },
-                                caption: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile. Try another name._`
-                            }, { quoted: msg });
-                        } else {
-                            await sock.sendMessage(from, { text: cleanMovieCaption }, { quoted: msg });
-                        }
+                        await sock.sendMessage(from, { text: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile (ya tamam streams 2GB WhatsApp limit se badi theen). Dusra naam try karein._` }, { quoted: msg });
                         return;
                     }
 
@@ -1913,18 +1913,8 @@ ${streamInfo.streamUrl}
                     });
 
                     const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
-                    if (metaRes.posterUrl) {
-                        try {
-                            await sock.sendMessage(from, {
-                                image: { url: metaRes.posterUrl },
-                                caption: qualityCard
-                            }, { quoted: msg });
-                        } catch (imgErr) {
-                            await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
-                        }
-                    } else {
-                        await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
-                    }
+                    // Send pure text card directly without poster (Zero media overhead, instant speed)
+                    await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
                     return;
                 }
 
