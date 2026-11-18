@@ -528,6 +528,8 @@ function parseQuotedArgs(text) {
     return matches;
 }
 
+let welcomeMessageSentOnce = false;
+
 async function startBot() {
     await restoreSessionFromId();
 
@@ -644,7 +646,8 @@ async function startBot() {
             }, 30 * 60 * 1000);
 
             try {
-                if (myJid) {
+                if (myJid && !welcomeMessageSentOnce) {
+                    welcomeMessageSentOnce = true;
                     const welcomeText = 
 `👑 *YOUPLIX WHATSAPP BOT CONNECTED!* 👑
 
@@ -719,16 +722,7 @@ async function startBot() {
                 const cleanTitle = (session.metadata?.title || session.title || 'Movie').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim();
                 const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
 
-                // Auto-delete the Quality Selection Menu to keep the chat clean
-                if (session.menuMsgKey) {
-                    try {
-                        await sock.sendMessage(from, { delete: session.menuMsgKey });
-                    } catch (e) {}
-                }
-                // Auto-delete the user's selection number message
-                try {
-                    await sock.sendMessage(from, { delete: msg.key });
-                } catch (e) {}
+                let progressMsgKey = session.menuMsgKey;
 
                 const initialText = createProgressCard(cleanTitle, stream.quality, {
                     percent: 0,
@@ -739,12 +733,18 @@ async function startBot() {
                     total: stream.size || 'Unknown'
                 });
 
-                let progressMsg = null;
-                try {
-                    progressMsg = await sock.sendMessage(from, { text: initialText });
-                } catch (e) {}
-
-                let uploadNotifyMsg = null;
+                // In-place edit the menu card directly into the live progress card (ZERO deletions, ZERO "You deleted this message" placeholders!)
+                if (progressMsgKey) {
+                    try {
+                        await sock.sendMessage(from, { text: initialText, edit: progressMsgKey });
+                    } catch (e) {
+                        const p = await sock.sendMessage(from, { text: initialText });
+                        progressMsgKey = p?.key;
+                    }
+                } else {
+                    const p = await sock.sendMessage(from, { text: initialText });
+                    progressMsgKey = p?.key;
+                }
 
                 try {
                     let lastLoggedPercent = -1;
@@ -754,12 +754,11 @@ async function startBot() {
                             console.log(`📥 [ARIA2 ${cleanTitle}]: ${prog.percent.toFixed(1)}% | ${prog.speed} | Peers: ${prog.peers || '16'}`);
                         }
 
-                        if (progressMsg?.key) {
+                        if (progressMsgKey) {
                             try {
                                 const updatedCard = createProgressCard(cleanTitle, stream.quality, prog);
-                                await sock.sendMessage(from, { text: updatedCard, edit: progressMsg.key });
+                                await sock.sendMessage(from, { text: updatedCard, edit: progressMsgKey });
                             } catch (editErr) {
-                                // Fallback logging if WhatsApp in-place edit is throttled
                                 console.error('[PROGRESS EDIT WARN]:', editErr.message);
                             }
                         }
@@ -768,9 +767,14 @@ async function startBot() {
                     const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
-                        uploadNotifyMsg = await sock.sendMessage(from, {
-                            text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`
-                        });
+                        if (progressMsgKey) {
+                            try {
+                                await sock.sendMessage(from, {
+                                    text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`,
+                                    edit: progressMsgKey
+                                });
+                            } catch (e) {}
+                        }
 
                         // Automatic split if file > 2GB (WhatsApp Document Limit)
                         const parts = splitLargeFile(result.filePath);
@@ -788,15 +792,13 @@ async function startBot() {
                             });
                         }
 
-                        // Auto-delete progress card & upload notify messages: ONLY final movie remains!
-                        if (progressMsg?.key) {
+                        // Smooth transition in the single message card
+                        if (progressMsgKey) {
                             try {
-                                await sock.sendMessage(from, { delete: progressMsg.key });
-                            } catch (e) {}
-                        }
-                        if (uploadNotifyMsg?.key) {
-                            try {
-                                await sock.sendMessage(from, { delete: uploadNotifyMsg.key });
+                                await sock.sendMessage(from, {
+                                    text: `✅ *${cleanTitle}* [${stream.quality}] delivery complete!\n🍿 *Enjoy watching with Youplix Cinema!* ✨`,
+                                    edit: progressMsgKey
+                                });
                             } catch (e) {}
                         }
                     } else {
@@ -1914,41 +1916,47 @@ ${streamInfo.streamUrl}
                         }
                     }
 
-                    const searchWaitMsg = await sock.sendMessage(from, { text: `🔍 *Searching Cinemeta & Torrentio for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
+                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching Cinemeta & Torrentio for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
 
                     const metaRes = await searchCinemeta(cleanQuery);
                     if (!metaRes.success || !metaRes.imdbId) {
-                        if (searchWaitMsg?.key) {
-                            try { await sock.sendMessage(from, { delete: searchWaitMsg.key }); } catch (e) {}
+                        try {
+                            await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"`, edit: statusMsg.key });
+                        } catch (e) {
+                            await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"` }, { quoted: msg });
                         }
-                        await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"` }, { quoted: msg });
                         return;
                     }
 
                     const type = isSeries ? 'series' : (metaRes.type || 'movie');
                     const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
 
-                    if (searchWaitMsg?.key) {
-                        try { await sock.sendMessage(from, { delete: searchWaitMsg.key }); } catch (e) {}
-                    }
-
                     if (!streamRes.success || streamRes.streams.length === 0) {
-                        // Clean text fallback without poster
                         const cleanMovieCaption = cleanCaption(metaRes.caption, config.customFooter, config.blockedList);
-                        await sock.sendMessage(from, { text: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile (ya tamam streams 2GB WhatsApp limit se badi theen). Dusra naam try karein._` }, { quoted: msg });
+                        try {
+                            await sock.sendMessage(from, { text: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile (ya tamam streams 2GB WhatsApp limit se badi theen). Dusra naam try karein._`, edit: statusMsg.key });
+                        } catch (e) {
+                            await sock.sendMessage(from, { text: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile (ya tamam streams 2GB WhatsApp limit se badi theen). Dusra naam try karein._` }, { quoted: msg });
+                        }
                         return;
                     }
 
                     const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
-                    // Send pure text card directly without poster (Zero media overhead, instant speed)
-                    const sentMenu = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                    // In-place edit status message into quality card (ZERO extra messages, ZERO deletions!)
+                    let menuKey = statusMsg.key;
+                    try {
+                        await sock.sendMessage(from, { text: qualityCard, edit: statusMsg.key });
+                    } catch (e) {
+                        const sentCard = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                        menuKey = sentCard?.key;
+                    }
 
-                    // Save interactive session for user selection (1, 2, 3) with menuMsgKey for auto-cleanup
+                    // Save interactive session for user selection (1, 2, 3) with menuMsgKey
                     saveUserSession(sender, {
                         metadata: metaRes,
                         streams: streamRes.streams,
                         title: metaRes.title,
-                        menuMsgKey: sentMenu?.key
+                        menuMsgKey: menuKey
                     });
                     return;
                 }
