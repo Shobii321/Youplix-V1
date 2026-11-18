@@ -561,48 +561,44 @@ async function startBot() {
     let pairingCodeRequested = false;
     const pairingPhone = config.pairingNumber || process.env.PAIRING_NUMBER;
 
-    if (pairingPhone && !state.creds.registered) {
-        setTimeout(async () => {
-            if (pairingCodeRequested) return;
-            pairingCodeRequested = true;
-            try {
-                let cleanNumber = pairingPhone.replace(/[^0-9]/g, '');
-                if (cleanNumber.startsWith('03')) cleanNumber = '92' + cleanNumber.slice(1);
-                if (cleanNumber.startsWith('0092')) cleanNumber = '92' + cleanNumber.slice(4);
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
 
-                await delay(4000);
-                const code = await sock.requestPairingCode(cleanNumber);
-                const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
-
-                // Write pairing code so Main Bot and WhatsApp chat can deliver it immediately
+        if (qr) {
+            latestQrBase64 = qr;
+            if (pairingPhone && !state.creds.registered && !pairingCodeRequested) {
+                pairingCodeRequested = true;
                 try {
-                    fs.writeFileSync(path.join(botEnv.rootDir, 'pairing_code.json'), JSON.stringify({
+                    let cleanNumber = pairingPhone.replace(/[^0-9]/g, '');
+                    if (cleanNumber.startsWith('03')) cleanNumber = '92' + cleanNumber.slice(1);
+                    if (cleanNumber.startsWith('0092')) cleanNumber = '92' + cleanNumber.slice(4);
+
+                    console.log(`⏳ [${botEnv.botName}] Requesting live pairing code for ${cleanNumber}...`);
+                    const code = await sock.requestPairingCode(cleanNumber);
+                    const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
+
+                    // Write pairing code to instance directory for Main Bot / WhatsApp delivery
+                    const pairFilePath = path.join(botEnv.rootDir, 'pairing_code.json');
+                    fs.writeFileSync(pairFilePath, JSON.stringify({
                         code: formattedCode,
                         rawCode: code,
                         phone: cleanNumber,
                         botName: botEnv.botName,
                         createdAt: Date.now()
                     }), 'utf8');
-                } catch (e) {}
 
-                console.log('\n=============================================');
-                console.log(`👑 [${botEnv.botName}] WHATSAPP 8-DIGIT PAIRING CODE:`);
-                console.log(`\n      👉   ${formattedCode}   👈\n`);
-                console.log('=============================================');
-                console.log('👉 Mobile WhatsApp open karein > Linked Devices');
-                console.log('👉 "Link with phone number instead" par tap karein');
-                console.log(`👉 Yeh code enter karein: ${formattedCode}`);
-                console.log('=============================================\n');
-            } catch (pErr) {}
-        }, 3000);
-    }
-
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr) {
-            latestQrBase64 = qr;
-            if (!pairingPhone) {
+                    console.log('\n=============================================');
+                    console.log(`👑 [${botEnv.botName}] WHATSAPP 8-DIGIT PAIRING CODE (ACTIVE):`);
+                    console.log(`\n      👉   ${formattedCode}   👈\n`);
+                    console.log('=============================================');
+                    console.log('👉 Mobile WhatsApp open karein > Linked Devices');
+                    console.log('👉 "Link with phone number instead" par tap karein');
+                    console.log(`👉 Yeh code enter karein: ${formattedCode}`);
+                    console.log('=============================================\n');
+                } catch (pErr) {
+                    console.error(`[${botEnv.botName}] Pairing code generation error:`, pErr.message);
+                }
+            } else if (!pairingPhone) {
                 console.log('\n=============================================');
                 console.log(`📌 [${botEnv.botName}] SCAN THIS QR CODE WITH WHATSAPP:`);
                 qrcode.generate(qr, { small: true });
@@ -1032,26 +1028,31 @@ async function startBot() {
                     if (phone) {
                         await sock.sendMessage(from, { text: `⏳ *Generating fresh pairing code for "${targetName}"...*\nThora intezar karein...` }, { quoted: msg });
                         try {
-                            const sessionDir = path.join(clientDir, 'sessions', 'auth');
-                            await pm2Manager.stopBotProcess(targetName);
-                            const { requestDirectPairingCode } = require('./lib/clientManager');
-                            const pairRes = await requestDirectPairingCode(sessionDir, phone);
+                            // Delete old pairing file
+                            try { fs.unlinkSync(pairFile); } catch (e) {}
+                            // Restart client bot so its live socket generates a fresh code
                             await pm2Manager.restartBotProcess(targetName);
 
-                            if (pairRes?.code) {
-                                await sock.sendMessage(from, {
-                                    text: `╭───「 🔑 *FRESH PAIRING CODE* 」\n` +
-                                          `│ 🤖 *Bot Name:* \`${targetName}\`\n` +
-                                          `│ 📱 *Phone:* \`${phone}\`\n` +
-                                          `│ ⚡ *Code:* \`${pairRes.code}\`\n` +
-                                          `╰────────────────────────\n\n` +
-                                          `👉 WhatsApp Linked Devices > "Link with phone number" mein enter karein!`
-                                }, { quoted: msg });
-                                return;
+                            // Wait for fresh pairing_code.json from live socket
+                            for (let i = 0; i < 12; i++) {
+                                await delay(1000);
+                                if (fs.existsSync(pairFile)) {
+                                    const pData = JSON.parse(fs.readFileSync(pairFile, 'utf8'));
+                                    if (pData?.code) {
+                                        await sock.sendMessage(from, {
+                                            text: `╭───「 🔑 *FRESH PAIRING CODE* 」\n` +
+                                                  `│ 🤖 *Bot Name:* \`${targetName}\`\n` +
+                                                  `│ 📱 *Phone:* \`${phone}\`\n` +
+                                                  `│ ⚡ *Code:* \`${pData.code}\`\n` +
+                                                  `╰────────────────────────\n\n` +
+                                                  `👉 WhatsApp Linked Devices > "Link with phone number instead" mein enter karein!\n` +
+                                                  `⏱️ *Validity:* 60 seconds`
+                                        }, { quoted: msg });
+                                        return;
+                                    }
+                                }
                             }
-                        } catch (genErr) {
-                            await pm2Manager.restartBotProcess(targetName);
-                        }
+                        } catch (genErr) {}
                     }
 
                     await sock.sendMessage(from, { text: `⚠️ Bot "${targetName}" ka koi active code nahi mila.\nFresh code ke liye chalaein: \`.deploybot ${targetName} <number>\`` }, { quoted: msg });
