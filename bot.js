@@ -1679,44 +1679,50 @@ ${streamInfo.streamUrl}
                 }
 
                 if (cmd === 'menu' || cmd === 'help') {
-                    const sub = args[0] ? args[0].toLowerCase() : '';
-                    let targetPage = 1;
-                    if (sub === '1' || sub === 'cinema' || sub === 'movies' || sub === 'movie') targetPage = 2;
-                    else if (sub === '2' || sub === 'fwd' || sub === 'forward' || sub === 'routes') targetPage = 3;
-                    else if (sub === '3' || sub === 'filter' || sub === 'block' || sub === 'protection') targetPage = 4;
-                    else if (sub === '4' || sub === 'vip' || sub === 'subscribers') targetPage = 5;
-                    else if (sub === '5' || sub === 'client' || sub === 'bots' || sub === 'network') targetPage = 6;
-                    else if (sub === '6' || sub === 'dl' || sub === 'download' || sub === 'media') targetPage = 7;
-                    else if (sub === '7' || sub === 'ai' || sub === 'gemini') targetPage = 8;
-                    else if (sub === '8' || sub === 'system' || sub === 'settings' || sub === 'status') targetPage = 9;
+                    try {
+                        const sub = args[0] ? args[0].toLowerCase() : '';
+                        let targetPage = 1;
+                        if (sub === '1' || sub === 'cinema' || sub === 'movies' || sub === 'movie') targetPage = 2;
+                        else if (sub === '2' || sub === 'fwd' || sub === 'forward' || sub === 'routes') targetPage = 3;
+                        else if (sub === '3' || sub === 'filter' || sub === 'block' || sub === 'protection') targetPage = 4;
+                        else if (sub === '4' || sub === 'vip' || sub === 'subscribers') targetPage = 5;
+                        else if (sub === '5' || sub === 'client' || sub === 'bots' || sub === 'network') targetPage = 6;
+                        else if (sub === '6' || sub === 'dl' || sub === 'download' || sub === 'media') targetPage = 7;
+                        else if (sub === '7' || sub === 'ai' || sub === 'gemini') targetPage = 8;
+                        else if (sub === '8' || sub === 'system' || sub === 'settings' || sub === 'status') targetPage = 9;
 
-                    const ownerDisplayName = config.groupName || (config.ownerNumber ? `Owner (${config.ownerNumber.slice(-4)})` : 'Configured Owner');
+                        const ownerDisplayName = config.groupName || (config.ownerNumber ? `Owner (${config.ownerNumber.slice(-4)})` : 'Configured Owner');
 
-                    // Access check for direct category navigation
-                    const cat = MENU_CONFIG.categories.find(c => c.page === targetPage);
-                    if (cat && cat.ownerOnly && !isOwner) {
-                        await sock.sendMessage(from, { 
-                            text: `🔒 *ACCESS RESTRICTED*\n\nCategory *"${cat.title}"* sirf Bot Admin/Owner ke liye makhsoos hai.\n\n✨ *Public Categories:*\n• Reply *1* ➔ 🎬 Cinema & Movies\n• Reply *6* ➔ 📥 Downloads & Media\n• Reply *7* ➔ 🧠 AI Assistant` 
-                        }, { quoted: msg });
-                        return;
-                    }
+                        // Access check for direct category navigation
+                        const categories = MENU_CONFIG?.categories || [];
+                        const cat = categories.find(c => c.page === targetPage);
+                        if (cat && cat.ownerOnly && !isOwner) {
+                            await sock.sendMessage(from, { 
+                                text: `🔒 *ACCESS RESTRICTED*\n\nCategory *"${cat.title}"* sirf Bot Admin/Owner ke liye makhsoos hai.\n\n✨ *Public Categories:*\n• Reply *1* ➔ 🎬 Cinema & Movies\n• Reply *6* ➔ 📥 Downloads & Media\n• Reply *7* ➔ 🧠 AI Assistant` 
+                            }, { quoted: msg });
+                            return;
+                        }
 
-                    startMenuSession(sender, from, {
-                        prefix,
-                        isOwner,
-                        ownerName: ownerDisplayName,
-                        page: targetPage
-                    });
+                        startMenuSession(sender, from, {
+                            prefix,
+                            isOwner,
+                            ownerName: ownerDisplayName,
+                            page: targetPage
+                        });
 
-                    const menuText = renderPageByIndex(targetPage, {
-                        prefix,
-                        isOwner,
-                        ownerName: ownerDisplayName
-                    });
+                        const menuText = renderPageByIndex(targetPage, {
+                            prefix,
+                            isOwner,
+                            ownerName: ownerDisplayName
+                        });
 
-                    const sent = await sock.sendMessage(from, { text: menuText }, { quoted: msg });
-                    if (sent?.key) {
-                        setMenuMessageKey(sender, from, sent.key);
+                        const sent = await sock.sendMessage(from, { text: menuText }, { quoted: msg });
+                        if (sent?.key) {
+                            setMenuMessageKey(sender, from, sent.key);
+                        }
+                    } catch (menuErr) {
+                        console.error('❌ [MENU LAUNCH ERROR]:', menuErr);
+                        await sock.sendMessage(from, { text: `❌ Menu load error: ${menuErr.message}` }, { quoted: msg });
                     }
                     return;
                 }

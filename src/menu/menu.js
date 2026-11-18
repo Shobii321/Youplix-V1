@@ -11,6 +11,7 @@ module.exports = {
     ...menuConfig,
     ...menuRenderer,
     ...menuNavigation,
+    MENU_CONFIG: menuConfig,
     menuConfig,
     menuRenderer,
     menuNavigation
