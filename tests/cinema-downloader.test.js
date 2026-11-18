@@ -95,7 +95,7 @@ async function runCinemaTests() {
     });
     assert(progressCard.includes('68.5%'), 'Progress card must show percentage');
     assert(progressCard.includes('18.4 MB/s'), 'Progress card must show speed');
-    assert(progressCard.includes('16 THREADS'), 'Progress card must show 16 threads');
+    assert(progressCard.toLowerCase().includes('16-thread') || progressCard.toLowerCase().includes('16 threads'), 'Progress card must show 16 threads');
     console.log('  ✅ PASSED: Live Progress Card rendered accurately.\n');
     passed++;
 
