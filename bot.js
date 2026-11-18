@@ -844,7 +844,8 @@ async function startBot() {
                         }
                     } catch (err) {
                         console.error('[ADULT DL ERROR]:', err.message);
-                        await sock.sendMessage(from, { text: `❌ Download error: ${err.message}` });
+                        const cleanErrMsg = err.message.replace(/^(Download error:\s*)+/i, '').trim();
+                        await sock.sendMessage(from, { text: `❌ Download error: ${cleanErrMsg}\n💡 _Kripya list se doosra video number select karein ya direct link bhejein._` });
                     } finally {
                         cleanupJobDir(jobDir);
                     }
@@ -2280,7 +2281,8 @@ ${streamInfo.streamUrl}
                                 await sock.sendMessage(from, { text: `❌ Video download fail ho gaya ya stream unavailable hai.` }, { quoted: msg });
                             }
                         } catch (err) {
-                            await sock.sendMessage(from, { text: `❌ Download error: ${err.message}` }, { quoted: msg });
+                            const cleanErrMsg = err.message.replace(/^(Download error:\s*)+/i, '').trim();
+                            await sock.sendMessage(from, { text: `❌ Download error: ${cleanErrMsg}\n💡 _Kripya working direct link ya doosra video try karein._` }, { quoted: msg });
                         } finally {
                             cleanupJobDir(jobDir);
                         }
