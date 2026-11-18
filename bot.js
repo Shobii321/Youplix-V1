@@ -24,6 +24,7 @@ const {
     clearUserSession, 
     createMovieQualityCard, 
     createProgressCard, 
+    createAdultSelectionCard,
     checkUserSelection 
 } = require('./lib/kumail_ui');
 const {
@@ -35,7 +36,7 @@ const {
     renderMainMenu,
     MENU_CONFIG
 } = require('./lib/menu');
-const { searchAdultAndVega } = require('./lib/movie_scrapers');
+const { searchAdultVideos, searchAdultAndVega } = require('./lib/movie_scrapers');
 const { askGemini } = require('./lib/ai');
 const { downloadMedia, downloadYouTube, downloadMovieWebFile, formatBytes } = require('./lib/downloader');
 const { formatJid, forwardWithoutDownload } = require('./lib/forwarder');
@@ -751,7 +752,105 @@ async function startBot() {
             // ==================== INTERACTIVE WHATSAPP QUALITY SELECTION ====================
             const selection = checkUserSelection(sender, text);
             if (selection) {
-                const { session, stream } = selection;
+                const { session, stream, item } = selection;
+
+                // Handle 18+ Adult Video / Web Series Selection
+                if (session.type === 'adult') {
+                    const targetItem = item || stream;
+                    const cleanTitle = (targetItem.title || 'Adult_Video').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim().slice(0, 60);
+                    const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
+                    let progressMsgKey = session.menuMsgKey;
+
+                    const initialText = createProgressCard(cleanTitle, targetItem.quality || '1080p', {
+                        percent: 0,
+                        slider: '░░░░░░░░░░░░',
+                        speed: 'Resolving stream...',
+                        eta: 'Calculating...',
+                        downloaded: '0 MB',
+                        total: 'Resolving...'
+                    });
+
+                    if (progressMsgKey) {
+                        try {
+                            await sock.sendMessage(from, { text: initialText, edit: progressMsgKey });
+                        } catch (e) {
+                            const p = await sock.sendMessage(from, { text: initialText });
+                            progressMsgKey = p?.key;
+                        }
+                    } else {
+                        const p = await sock.sendMessage(from, { text: initialText });
+                        progressMsgKey = p?.key;
+                    }
+
+                    try {
+                        let streamUrl = targetItem.url;
+                        if (!streamUrl.startsWith('magnet:') && !/\.(mp4|mkv|avi)$/i.test(streamUrl)) {
+                            const extractRes = await extractWithYtDlp(streamUrl);
+                            if (extractRes.success && extractRes.url) {
+                                streamUrl = extractRes.url;
+                            }
+                        }
+
+                        const onProgress = async (prog) => {
+                            if (progressMsgKey) {
+                                try {
+                                    const updatedCard = createProgressCard(cleanTitle, targetItem.quality || '1080p', prog);
+                                    await sock.sendMessage(from, { text: updatedCard, edit: progressMsgKey });
+                                } catch (editErr) {}
+                            }
+                        };
+
+                        const result = await downloadWithAria2(streamUrl, jobDir, onProgress);
+                        if (result?.filePath && fs.existsSync(result.filePath)) {
+                            if (progressMsgKey) {
+                                try {
+                                    await sock.sendMessage(from, {
+                                        text: `⚡ *Download Complete!* Uploading video document to WhatsApp...`,
+                                        edit: progressMsgKey
+                                    });
+                                } catch (e) {}
+                            }
+
+                            const parts = splitLargeFile(result.filePath);
+                            for (let i = 0; i < parts.length; i++) {
+                                const partPath = parts[i];
+                                const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
+
+                                let docCaption = `🔞 *${cleanTitle}* [${targetItem.quality || '1080p'}]${partLabel}`;
+                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                                if (!isFooterOff) {
+                                    docCaption += `\n\n${config.customFooter}`;
+                                }
+
+                                await sock.sendMessage(from, {
+                                    document: { url: partPath },
+                                    mimetype: 'video/mp4',
+                                    fileName: `${cleanTitle}${partLabel}.mp4`,
+                                    caption: docCaption
+                                });
+                            }
+
+                            if (progressMsgKey) {
+                                try {
+                                    await sock.sendMessage(from, {
+                                        text: `✅ *${cleanTitle}* delivered! 🍿`,
+                                        edit: progressMsgKey
+                                    });
+                                } catch (e) {}
+                            }
+                        } else {
+                            await sock.sendMessage(from, { text: `❌ Video download fail ho gaya. Kripya doosra video ya link try karein.` });
+                        }
+                    } catch (err) {
+                        console.error('[ADULT DL ERROR]:', err.message);
+                        await sock.sendMessage(from, { text: `❌ Download error: ${err.message}` });
+                    } finally {
+                        cleanupJobDir(jobDir);
+                    }
+                    return;
+                }
+
+                // Regular Movie / Series Selection
                 const cleanTitle = (session.metadata?.title || session.title || 'Movie').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim();
                 const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
 
@@ -2106,7 +2205,39 @@ ${streamInfo.streamUrl}
                 // ==================== STREAM B: ADULT CONTENT & 18+ (/18+, /adult) ====================
                 if (cmd === '18+' || cmd === 'adult' || cmd === 'hot') {
                     if (!query) {
-                        await sock.sendMessage(from, { text: `🔞 *Usage:*\n\`/18+ <Adult Video URL>\` (e.g. Brazzers, Xvideos, Pornhub link)\n\`/18+ <Query>\` (e.g. Indian 18+ Web Series name)` }, { quoted: msg });
+                        const adultPortalMenu = 
+`╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
+     🔞 *YOUPLIX 18+ PORTAL*
+     ✨ _PREMIUM ADULT & SERIES_
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
+
+👑 *INDIAN BOLD WEB SERIES PLATFORMS:*
+🎬 *Ullu* — Charmsukh, Palang Tod, Kavita Bhabhi
+🎬 *Kooku* — Chull, Suno Sasurji, Anokhi Kahaniya
+🎬 *PrimeShots* — Mrs Saxena, Siyapa, Kiss Miss
+🎬 *Voovi* — Dhanwan, Rangraliya, Chatpatta
+🎬 *Hunters* — Dhamaka, Paro, Kitaab
+🎬 *Rabbit Movies* — Sulabh Shauchalay, Mohini
+🎬 *Nuefliks, Fliz, HotShots, Besharams, MoodX, Masti Prime*
+🎬 *MX Player (Bold)* — Aashram, Mastram, Hello Mini
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+👠 *ADULT STARS & MODELS CATALOG:*
+🔥 Mia Khalifa • Sunny Leone • Eva Elfie
+🔥 Abella Danger • Lana Rhoades • Kendra Lust
+🔥 Riley Reid • Angela White • Emily Willis
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+⚡ *HOW TO SEARCH & DOWNLOAD:*
+👉 *Search Model/Star:* \`/18+ mia khalifa\`
+👉 *Search Web Series:* \`/18+ ullu charmsukh\`
+👉 *Search Platform:* \`/18+ kooku\`
+👉 *Direct Video URL:* \`/18+ <adult video link>\`
+
+💡 _Search ke baad numbered list aayegi. Sirf number (1, 2, 3...) bhej kar fast 16-thread download lagayein!_
+✨ _POWERED BY YOUPLIX V1_`;
+
+                        await sock.sendMessage(from, { text: adultPortalMenu }, { quoted: msg });
                         return;
                     }
 
@@ -2133,11 +2264,17 @@ ${streamInfo.streamUrl}
 
                             const dlResult = await downloadWithAria2(targetStreamUrl, jobDir, onProgress);
                             if (dlResult?.filePath && fs.existsSync(dlResult.filePath)) {
+                                let docCaption = `🔞 *Adult Video Download Complete!*\n⚡ *Downloaded via 16-Thread Aria2c*\n💾 *Size:* ${formatBytes(dlResult.fileSize)}`;
+                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                                if (!isFooterOff) {
+                                    docCaption += `\n\n${config.customFooter}`;
+                                }
+
                                 await sock.sendMessage(from, {
                                     document: { url: dlResult.filePath },
                                     mimetype: 'video/mp4',
                                     fileName: `${cleanTitle}.mp4`,
-                                    caption: `🔞 *Adult Video Download Complete!*\n⚡ *Downloaded via 16-Thread Aria2c*\n💾 *Size:* ${formatBytes(dlResult.fileSize)}`
+                                    caption: docCaption
                                 }, { quoted: msg });
                             }
                         } catch (err) {
@@ -2148,18 +2285,26 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    // If search query passed: search catalog
-                    await sock.sendMessage(from, { text: `🔞 *Searching 18+ Adult Catalog for: "${query}"...*` }, { quoted: msg });
-                    const scRes = await searchAdultAndVega(query);
-                    if (scRes.success && scRes.results.length > 0) {
-                        let textRes = `🔞 *18+ ADULT & WEB SERIES SEARCH RESULTS:*\n\n`;
-                        scRes.results.forEach((r, idx) => {
-                            textRes += `*[${idx + 1}]* ${r.title}\n🔗 ${r.url}\n\n`;
+                    // If search query passed: search catalog (stars & web series)
+                    await sock.sendMessage(from, { text: `🔞 *Searching 18+ Adult & Web Series Catalog for: "${query}"...*` }, { quoted: msg });
+                    const adultRes = await searchAdultVideos(query);
+                    if (adultRes.success && adultRes.results.length > 0) {
+                        const cardText = createAdultSelectionCard(query, adultRes.results);
+                        const sentCard = await sock.sendMessage(from, { text: cardText }, { quoted: msg });
+                        saveUserSession(sender, {
+                            type: 'adult',
+                            query,
+                            items: adultRes.results,
+                            menuMsgKey: sentCard?.key
                         });
-                        textRes += `💡 _Direct download ke liye link bhejain: \`/link <url>\`_`;
-                        await sock.sendMessage(from, { text: textRes }, { quoted: msg });
                     } else {
-                        await sock.sendMessage(from, { text: `❌ Koi 18+ result nahi mila: "${query}"` }, { quoted: msg });
+                        await sock.sendMessage(from, {
+                            text: `❌ Koi 18+ video ya web series nahi mili: "*${query}*"\n\n` +
+                                  `💡 *Suggestions:*\n` +
+                                  `• Star name try karein: \`/18+ mia khalifa\`, \`/18+ eva elfie\`\n` +
+                                  `• Platform series: \`/18+ ullu charmsukh\`, \`/18+ kooku\`, \`/18+ primeshots\`\n` +
+                                  `• Direct adult video link bhejein: \`/18+ <url>\` direct 16-thread download ke liye!`
+                        }, { quoted: msg });
                     }
                     return;
                 }
