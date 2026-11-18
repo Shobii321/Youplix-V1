@@ -1,4 +1,13 @@
 try { require('dotenv').config(); } catch (e) {}
+
+// Process Stability & Crash Protection
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('⚠️ [CRASH GUARD - UNHANDLED REJECTION]:', reason?.message || reason);
+});
+process.on('uncaughtException', (err) => {
+    console.error('⚠️ [CRASH GUARD - UNCAUGHT EXCEPTION]:', err?.message || err);
+});
+
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, delay, generateForwardMessageContent } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
@@ -568,36 +577,41 @@ async function startBot() {
             latestQrBase64 = qr;
             if (pairingPhone && !state.creds.registered && !pairingCodeRequested) {
                 pairingCodeRequested = true;
-                try {
-                    let cleanNumber = pairingPhone.replace(/[^0-9]/g, '');
-                    if (cleanNumber.startsWith('03')) cleanNumber = '92' + cleanNumber.slice(1);
-                    if (cleanNumber.startsWith('0092')) cleanNumber = '92' + cleanNumber.slice(4);
+                setTimeout(async () => {
+                    try {
+                        let cleanNumber = pairingPhone.replace(/[^0-9]/g, '');
+                        if (cleanNumber.startsWith('00')) cleanNumber = cleanNumber.slice(2);
+                        if (cleanNumber.startsWith('03')) cleanNumber = '92' + cleanNumber.slice(1);
+                        if (cleanNumber.startsWith('0')) cleanNumber = '92' + cleanNumber.slice(1);
 
-                    console.log(`⏳ [${botEnv.botName}] Requesting live pairing code for ${cleanNumber}...`);
-                    const code = await sock.requestPairingCode(cleanNumber);
-                    const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
+                        console.log(`⏳ [${botEnv.botName}] Requesting live pairing code for ${cleanNumber}...`);
+                        const code = await sock.requestPairingCode(cleanNumber);
+                        const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
 
-                    // Write pairing code to instance directory for Main Bot / WhatsApp delivery
-                    const pairFilePath = path.join(botEnv.rootDir, 'pairing_code.json');
-                    fs.writeFileSync(pairFilePath, JSON.stringify({
-                        code: formattedCode,
-                        rawCode: code,
-                        phone: cleanNumber,
-                        botName: botEnv.botName,
-                        createdAt: Date.now()
-                    }), 'utf8');
+                        // Write pairing code to instance directory for Main Bot / WhatsApp delivery
+                        const pairFilePathJson = path.join(botEnv.rootDir, 'pairing_code.json');
+                        const pairFilePathTxt = path.join(botEnv.rootDir, 'pairing_code.txt');
+                        fs.writeFileSync(pairFilePathJson, JSON.stringify({
+                            code: formattedCode,
+                            rawCode: code,
+                            phone: cleanNumber,
+                            botName: botEnv.botName,
+                            createdAt: Date.now()
+                        }), 'utf8');
+                        fs.writeFileSync(pairFilePathTxt, formattedCode, 'utf8');
 
-                    console.log('\n=============================================');
-                    console.log(`👑 [${botEnv.botName}] WHATSAPP 8-DIGIT PAIRING CODE (ACTIVE):`);
-                    console.log(`\n      👉   ${formattedCode}   👈\n`);
-                    console.log('=============================================');
-                    console.log('👉 Mobile WhatsApp open karein > Linked Devices');
-                    console.log('👉 "Link with phone number instead" par tap karein');
-                    console.log(`👉 Yeh code enter karein: ${formattedCode}`);
-                    console.log('=============================================\n');
-                } catch (pErr) {
-                    console.error(`[${botEnv.botName}] Pairing code generation error:`, pErr.message);
-                }
+                        console.log('\n=============================================');
+                        console.log(`👑 [${botEnv.botName}] WHATSAPP 8-DIGIT PAIRING CODE (ACTIVE):`);
+                        console.log(`\n      👉   ${formattedCode}   👈\n`);
+                        console.log('=============================================');
+                        console.log('👉 Mobile WhatsApp open karein > Linked Devices');
+                        console.log('👉 "Link with phone number instead" par tap karein');
+                        console.log(`👉 Yeh code enter karein: ${formattedCode}`);
+                        console.log('=============================================\n');
+                    } catch (pErr) {
+                        console.error(`[${botEnv.botName}] Pairing code generation error:`, pErr.message);
+                    }
+                }, 4500);
             } else if (!pairingPhone) {
                 console.log('\n=============================================');
                 console.log(`📌 [${botEnv.botName}] SCAN THIS QR CODE WITH WHATSAPP:`);
@@ -942,8 +956,19 @@ async function startBot() {
                         return;
                     }
 
+                    // RAM Protection: Check available memory before creating/spawning client bot
+                    const availMem = pm2Manager.getAvailableMemoryMB();
+                    if (availMem < 250) {
+                        await sock.sendMessage(from, { 
+                            text: `❌ *Server RAM Alert:* VPS par sirf \`${availMem} MB\` free RAM bachi hai.\nKam az kam 250 MB free RAM chahiye naya bot deploy karne ke liye.` 
+                        }, { quoted: msg });
+                        return;
+                    }
+
                     let cleanPhone = phoneOrSession.replace(/[^0-9]/g, '');
+                    if (cleanPhone.startsWith('00')) cleanPhone = cleanPhone.slice(2);
                     if (cleanPhone.startsWith('03')) cleanPhone = '92' + cleanPhone.slice(1);
+                    else if (cleanPhone.startsWith('0')) cleanPhone = '92' + cleanPhone.slice(1);
                     else if (cleanPhone.startsWith('3') && cleanPhone.length === 10) cleanPhone = '92' + cleanPhone;
 
                     await sock.sendMessage(from, { 
@@ -958,6 +983,16 @@ async function startBot() {
 
                     if (!deployRes.success) {
                         await sock.sendMessage(from, { text: `❌ *Deployment Failed:*\n${deployRes.error}` }, { quoted: msg });
+                        return;
+                    }
+
+                    // Verify process is actually online in PM2 (wait 5 seconds)
+                    const statusCheck = await pm2Manager.verifyProcessOnline(targetName, 5000);
+                    if (!statusCheck.online) {
+                        const logs = await pm2Manager.getProcessLogs(targetName, 30);
+                        await sock.sendMessage(from, {
+                            text: `❌ *Client Bot Startup Warning!*\nProcess \`${deployRes.processName}\` online nahi aaya (Status: ${statusCheck.process?.status || 'stopped'}).\n\n📄 *PM2 Logs:*\n\`\`\`${logs.slice(0, 900)}\`\`\``
+                        }, { quoted: msg });
                         return;
                     }
 
@@ -977,9 +1012,8 @@ async function startBot() {
                     } else {
                         let reply = `✅ *YOUPLIX CLIENT BOT DEPLOYED!* 🚀\n\n`;
                         reply += `🤖 *Bot Name:* ${deployRes.clientName}\n`;
-                        reply += `⚙️ *PM2 Process:* \`${deployRes.processName}\`\n`;
-                        reply += `📁 *Directory:* \`${deployRes.clientDir}\`\n`;
-                        reply += `📋 *Process Status:* Started in PM2.\n\n`;
+                        reply += `⚙️ *PM2 Process:* \`${deployRes.processName}\` (Status: Online)\n`;
+                        reply += `📁 *Directory:* \`${deployRes.clientDir}\`\n\n`;
                         reply += `💡 _Pairing code check karne ke liye likhein: \`.pairingcode ${deployRes.clientName}\`_`;
                         await sock.sendMessage(from, { text: reply }, { quoted: msg });
                     }
@@ -994,12 +1028,14 @@ async function startBot() {
                     }
 
                     const clientDir = resolveClientDir(targetName, clientManager.clientsBaseDir);
-                    const pairFile = path.join(clientDir, 'pairing_code.json');
+                    const pairFileJson = path.join(clientDir, 'pairing_code.json');
+                    const pairFileTxt = path.join(clientDir, 'pairing_code.txt');
                     const configPath = path.join(clientDir, 'config.json');
 
-                    if (fs.existsSync(pairFile)) {
+                    // Check existing code first
+                    if (fs.existsSync(pairFileJson)) {
                         try {
-                            const pData = JSON.parse(fs.readFileSync(pairFile, 'utf8'));
+                            const pData = JSON.parse(fs.readFileSync(pairFileJson, 'utf8'));
                             const ageSec = Math.floor((Date.now() - (pData.createdAt || 0)) / 1000);
                             if (ageSec < 60) {
                                 await sock.sendMessage(from, {
@@ -1009,53 +1045,56 @@ async function startBot() {
                                           `│ ⚡ *Code:* \`${pData.code}\`\n` +
                                           `│ ⏱️ *Generated:* ${ageSec}s pehle (Active)\n` +
                                           `╰────────────────────────\n\n` +
-                                          `👉 WhatsApp Linked Devices > "Link with phone number" mein enter karein!`
+                                          `👉 WhatsApp Linked Devices > "Link with phone number instead" mein enter karein!`
                                 }, { quoted: msg });
                                 return;
                             }
                         } catch (e) {}
                     }
 
-                    // Regenerate fresh code
-                    let phone = args[1] ? args[1].trim() : '';
-                    if (!phone && fs.existsSync(configPath)) {
-                        try {
-                            const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-                            phone = cfg.pairingNumber || cfg.ownerNumber || '';
-                        } catch (e) {}
-                    }
-
-                    if (phone) {
-                        await sock.sendMessage(from, { text: `⏳ *Generating fresh pairing code for "${targetName}"...*\nThora intezar karein...` }, { quoted: msg });
-                        try {
-                            // Delete old pairing file
-                            try { fs.unlinkSync(pairFile); } catch (e) {}
-                            // Restart client bot so its live socket generates a fresh code
-                            await pm2Manager.restartBotProcess(targetName);
-
-                            // Wait for fresh pairing_code.json from live socket
-                            for (let i = 0; i < 12; i++) {
-                                await delay(1000);
-                                if (fs.existsSync(pairFile)) {
-                                    const pData = JSON.parse(fs.readFileSync(pairFile, 'utf8'));
-                                    if (pData?.code) {
-                                        await sock.sendMessage(from, {
-                                            text: `╭───「 🔑 *FRESH PAIRING CODE* 」\n` +
-                                                  `│ 🤖 *Bot Name:* \`${targetName}\`\n` +
-                                                  `│ 📱 *Phone:* \`${phone}\`\n` +
-                                                  `│ ⚡ *Code:* \`${pData.code}\`\n` +
-                                                  `╰────────────────────────\n\n` +
-                                                  `👉 WhatsApp Linked Devices > "Link with phone number instead" mein enter karein!\n` +
-                                                  `⏱️ *Validity:* 60 seconds`
-                                        }, { quoted: msg });
-                                        return;
-                                    }
+                    // Poll every 2s for up to 25s
+                    await sock.sendMessage(from, { text: `⏳ *Fetching pairing code for "${targetName}"...*\nThora intezar karein...` }, { quoted: msg });
+                    
+                    let foundCode = null;
+                    let foundPhone = '';
+                    for (let i = 0; i < 12; i++) {
+                        await delay(2000);
+                        if (fs.existsSync(pairFileTxt)) {
+                            try {
+                                const c = fs.readFileSync(pairFileTxt, 'utf8').trim();
+                                if (c) { foundCode = c; break; }
+                            } catch (e) {}
+                        }
+                        if (fs.existsSync(pairFileJson)) {
+                            try {
+                                const pData = JSON.parse(fs.readFileSync(pairFileJson, 'utf8'));
+                                if (pData?.code) {
+                                    foundCode = pData.code;
+                                    foundPhone = pData.phone || '';
+                                    break;
                                 }
-                            }
-                        } catch (genErr) {}
+                            } catch (e) {}
+                        }
                     }
 
-                    await sock.sendMessage(from, { text: `⚠️ Bot "${targetName}" ka koi active code nahi mila.\nFresh code ke liye chalaein: \`.deploybot ${targetName} <number>\`` }, { quoted: msg });
+                    if (foundCode) {
+                        await sock.sendMessage(from, {
+                            text: `╭───「 🔑 *CLIENT PAIRING CODE* 」\n` +
+                                  `│ 🤖 *Bot Name:* \`${targetName}\`\n` +
+                                  `│ 📱 *Client Phone:* \`${foundPhone || 'Linked Phone'}\`\n` +
+                                  `│ ⚡ *Code:* \`${foundCode}\`\n` +
+                                  `╰────────────────────────\n\n` +
+                                  `👉 WhatsApp Linked Devices > "Link with phone number instead" mein enter karein!\n` +
+                                  `⏱️ *Validity:* 60 seconds`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    // If not found, fetch PM2 logs to diagnose why client bot didn't produce code
+                    const recentLogs = await pm2Manager.getProcessLogs(targetName, 20);
+                    await sock.sendMessage(from, { 
+                        text: `⚠️ Bot "${targetName}" ka active code nahi mila.\n\n📄 *Recent PM2 Logs:*\n\`\`\`${recentLogs.slice(0, 800)}\`\`\`\n\nFresh code ke liye chalaein: \`.deploybot ${targetName} <number>\`` 
+                    }, { quoted: msg });
                     return;
                 }
 
