@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 
 const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
-const { downloadWithAria2, extractWithYtDlp, cleanupJobDir } = require('./lib/cinema_downloader');
+const { downloadWithAria2, extractWithYtDlp, cleanupJobDir, splitLargeFile } = require('./lib/cinema_downloader');
 const { 
     saveUserSession, 
     getUserSession, 
@@ -719,6 +719,17 @@ async function startBot() {
                 const cleanTitle = (session.metadata?.title || session.title || 'Movie').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim();
                 const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
 
+                // Auto-delete the Quality Selection Menu to keep the chat clean
+                if (session.menuMsgKey) {
+                    try {
+                        await sock.sendMessage(from, { delete: session.menuMsgKey });
+                    } catch (e) {}
+                }
+                // Auto-delete the user's selection number message
+                try {
+                    await sock.sendMessage(from, { delete: msg.key });
+                } catch (e) {}
+
                 const initialText = createProgressCard(cleanTitle, stream.quality, {
                     percent: 0,
                     slider: '░░░░░░░░░░░░',
@@ -730,8 +741,10 @@ async function startBot() {
 
                 let progressMsg = null;
                 try {
-                    progressMsg = await sock.sendMessage(from, { text: initialText }, { quoted: msg });
+                    progressMsg = await sock.sendMessage(from, { text: initialText });
                 } catch (e) {}
+
+                let uploadNotifyMsg = null;
 
                 try {
                     let lastLoggedPercent = -1;
@@ -755,23 +768,37 @@ async function startBot() {
                     const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
-                        if (result.fileSize > 2000 * 1024 * 1024) {
+                        uploadNotifyMsg = await sock.sendMessage(from, {
+                            text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`
+                        });
+
+                        // Automatic split if file > 2GB (WhatsApp Document Limit)
+                        const parts = splitLargeFile(result.filePath);
+
+                        for (let i = 0; i < parts.length; i++) {
+                            const partPath = parts[i];
+                            const partStat = fs.statSync(partPath);
+                            const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
+
                             await sock.sendMessage(from, {
-                                text: `⚠️ *File Size (${formatBytes(result.fileSize)}) WhatsApp Document Limit (2GB) se zyada hai!*\nWhatsApp 2GB se badi video document upload allow nahi karta.\nBaraye meherbani choti quality (jaise 720p ya 480p) muntakhib karein jo 2GB se kam ho.`
-                            }, { quoted: msg });
-                            return;
+                                document: { url: partPath },
+                                mimetype: 'video/mp4',
+                                fileName: `${cleanTitle}_${stream.quality}${partLabel}.mp4`,
+                                caption: `🎬 *${cleanTitle}* [${stream.quality}]${partLabel}\n⚡ *Aria2c IDM-Grade Cinema Engine*\n💾 *File Size:* ${formatBytes(partStat.size)}\n🍿 *Enjoy with Youplix Cinema!*`
+                            });
                         }
 
-                        await sock.sendMessage(from, {
-                            text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`
-                        }, { quoted: msg });
-
-                        await sock.sendMessage(from, {
-                            document: { url: result.filePath },
-                            mimetype: 'video/mp4',
-                            fileName: `${cleanTitle}_${stream.quality}.mp4`,
-                            caption: `🎬 *${cleanTitle}* [${stream.quality}]\n⚡ *High-Speed 16-Thread Aria2c Engine*\n💾 *File Size:* ${formatBytes(result.fileSize)}\n🍿 *Enjoy with Youplix Cinema!*`
-                        }, { quoted: msg });
+                        // Auto-delete progress card & upload notify messages: ONLY final movie remains!
+                        if (progressMsg?.key) {
+                            try {
+                                await sock.sendMessage(from, { delete: progressMsg.key });
+                            } catch (e) {}
+                        }
+                        if (uploadNotifyMsg?.key) {
+                            try {
+                                await sock.sendMessage(from, { delete: uploadNotifyMsg.key });
+                            } catch (e) {}
+                        }
                     } else {
                         await sock.sendMessage(from, { text: `❌ Download failed or file was empty.` }, { quoted: msg });
                     }
@@ -1887,16 +1914,23 @@ ${streamInfo.streamUrl}
                         }
                     }
 
-                    await sock.sendMessage(from, { text: `🔍 *Searching Cinemeta & Torrentio for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
+                    const searchWaitMsg = await sock.sendMessage(from, { text: `🔍 *Searching Cinemeta & Torrentio for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
 
                     const metaRes = await searchCinemeta(cleanQuery);
                     if (!metaRes.success || !metaRes.imdbId) {
+                        if (searchWaitMsg?.key) {
+                            try { await sock.sendMessage(from, { delete: searchWaitMsg.key }); } catch (e) {}
+                        }
                         await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"` }, { quoted: msg });
                         return;
                     }
 
                     const type = isSeries ? 'series' : (metaRes.type || 'movie');
                     const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
+
+                    if (searchWaitMsg?.key) {
+                        try { await sock.sendMessage(from, { delete: searchWaitMsg.key }); } catch (e) {}
+                    }
 
                     if (!streamRes.success || streamRes.streams.length === 0) {
                         // Clean text fallback without poster
@@ -1905,16 +1939,17 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    // Save interactive session for user selection (1, 2, 3)
+                    const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
+                    // Send pure text card directly without poster (Zero media overhead, instant speed)
+                    const sentMenu = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+
+                    // Save interactive session for user selection (1, 2, 3) with menuMsgKey for auto-cleanup
                     saveUserSession(sender, {
                         metadata: metaRes,
                         streams: streamRes.streams,
-                        title: metaRes.title
+                        title: metaRes.title,
+                        menuMsgKey: sentMenu?.key
                     });
-
-                    const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
-                    // Send pure text card directly without poster (Zero media overhead, instant speed)
-                    await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
                     return;
                 }
 

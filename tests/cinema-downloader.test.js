@@ -15,7 +15,7 @@ const {
     checkUserSelection, 
     clearUserSession 
 } = require('../lib/kumail_ui');
-const { renderSlider, cleanupJobDir } = require('../lib/cinema_downloader');
+const { renderSlider, cleanupJobDir, getPublicTrackers, splitLargeFile } = require('../lib/cinema_downloader');
 
 async function runCinemaTests() {
     console.log('╔═══════════════════════════════════════════════════════════════╗');
@@ -109,6 +109,28 @@ async function runCinemaTests() {
     cleanupJobDir(testTempDir);
     assert(!fs.existsSync(testTempDir), 'Test temp dir must be completely erased');
     console.log('  ✅ PASSED: Zero-disk-leak cleanup verified.\n');
+    passed++;
+
+    // Test 7: Public Trackers Internet Cache (24h refresh)
+    console.log('▶ TEST 7: Dynamic Public Trackers Fetch & Cache (24h)...');
+    const trackers = await getPublicTrackers();
+    assert(Array.isArray(trackers) && trackers.length > 0, 'Trackers must return an array');
+    assert(trackers.some(t => t.startsWith('udp://') || t.startsWith('http')), 'Trackers must have valid URLs');
+    console.log(`  ✅ PASSED: Loaded ${trackers.length} public trackers successfully.\n`);
+    passed++;
+
+    // Test 8: Large File Chunk Splitter (>2GB WhatsApp Limit)
+    console.log('▶ TEST 8: File Chunk Splitter for >2GB WhatsApp Limit...');
+    const splitTestDir = path.resolve(__dirname, 'sandbox_split_test');
+    fs.mkdirSync(splitTestDir, { recursive: true });
+    const dummyFile = path.join(splitTestDir, 'movie_large.mp4');
+    // Create 5MB dummy file and test splitting with 2MB chunk size
+    fs.writeFileSync(dummyFile, Buffer.alloc(5 * 1024 * 1024, 0x41));
+    const parts = splitLargeFile(dummyFile, 2 * 1024 * 1024);
+    assert.strictEqual(parts.length, 3, '5MB file split with 2MB chunk limit must yield 3 parts');
+    assert(parts.every(p => fs.existsSync(p)), 'All split parts must exist on disk');
+    cleanupJobDir(splitTestDir);
+    console.log('  ✅ PASSED: Large file split into clean parts and verified.\n');
     passed++;
 
     console.log('=================================================================');
