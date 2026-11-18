@@ -734,12 +734,21 @@ async function startBot() {
                 } catch (e) {}
 
                 try {
+                    let lastLoggedPercent = -1;
                     const onProgress = async (prog) => {
+                        if (Math.floor(prog.percent) !== lastLoggedPercent) {
+                            lastLoggedPercent = Math.floor(prog.percent);
+                            console.log(`📥 [ARIA2 ${cleanTitle}]: ${prog.percent.toFixed(1)}% | ${prog.speed} | Peers: ${prog.peers || '16'}`);
+                        }
+
                         if (progressMsg?.key) {
                             try {
                                 const updatedCard = createProgressCard(cleanTitle, stream.quality, prog);
                                 await sock.sendMessage(from, { text: updatedCard, edit: progressMsg.key });
-                            } catch (editErr) {}
+                            } catch (editErr) {
+                                // Fallback logging if WhatsApp in-place edit is throttled
+                                console.error('[PROGRESS EDIT WARN]:', editErr.message);
+                            }
                         }
                     };
 
