@@ -26,6 +26,15 @@ const {
     createProgressCard, 
     checkUserSelection 
 } = require('./lib/kumail_ui');
+const {
+    startMenuSession,
+    handleMenuNavigation,
+    setMenuMessageKey,
+    clearMenuSession,
+    renderPageByIndex,
+    renderMainMenu,
+    MENU_CONFIG
+} = require('./lib/menu');
 const { searchAdultAndVega } = require('./lib/movie_scrapers');
 const { askGemini } = require('./lib/ai');
 const { downloadMedia, downloadYouTube, downloadMovieWebFile, formatBytes } = require('./lib/downloader');
@@ -834,14 +843,30 @@ async function startBot() {
                 return;
             }
 
-            if (isCommand) {
-                const isOwner = msg.key.fromMe || 
-                                (config.ownerNumber && senderPhone.includes(config.ownerNumber.replace(/[^0-9]/g, '')));
+            const isOwner = msg.key.fromMe || 
+                            (config.ownerNumber && senderPhone.includes(config.ownerNumber.replace(/[^0-9]/g, '')));
 
+            // ==================== INTERACTIVE MULTI-PAGE MENU NAVIGATION ====================
+            const menuAction = handleMenuNavigation(sender, from, text, isOwner, config);
+            if (menuAction) {
+                if (menuAction.editKey && !menuAction.isError) {
+                    try {
+                        await sock.sendMessage(from, { text: menuAction.text, edit: menuAction.editKey });
+                        return;
+                    } catch (e) {}
+                }
+                const sentMenu = await sock.sendMessage(from, { text: menuAction.text }, { quoted: msg });
+                if (sentMenu?.key && !menuAction.isError) {
+                    setMenuMessageKey(sender, from, sentMenu.key);
+                }
+                return;
+            }
+
+            if (isCommand) {
                 const ownerOnlyCommands = [
                     'setsource', 'settarget', 'setsourcebyname', 'settargetbyname',
                     'addroute', 'setroute', 'connect', 'delroute', 'removeroute', 'clearroutes', 'routes', 'listroutes',
-                    'groups', 'listgroups', 'allgroups', 'findgroup', 'searchgroup', 'jid', 'fwd', 'forward', 'send',
+                    'groups', 'listgroups', 'allgroups', 'findgroup', 'searchgroup', 'jid', 'fwd', 'forward', 'frwd', 'send',
                     'block', 'blockword', 'blocklink', 'unblock', 'unblockword', 'unblocklink', 'blocklist', 'blocked', 'blocktext',
                     'addvip', 'setvip', 'delvip', 'removevip', 'vips', 'viplist', 'subscribers', 'checkvip', 'renewvip',
                     'session', 'getsession', 'sessionid', 'setsession', 'setpairing', 'pairingcode',
@@ -1646,53 +1671,53 @@ ${streamInfo.streamUrl}
                     return;
                 }
 
+                if (cmd === 'cancel' || cmd === 'stopdl') {
+                    clearUserSession(sender);
+                    clearMenuSession(sender, from);
+                    await sock.sendMessage(from, { text: '🛑 *Active movie selection and menu session have been cancelled.*' }, { quoted: msg });
+                    return;
+                }
+
                 if (cmd === 'menu' || cmd === 'help') {
-                    const menuText = 
-`╭───「 🎬 *YOUPLIX PRO CINEMA* 」
-│ 👑 Admin: 03172719162
-│ ⚡ Speed: 16-Thread Fast Engine
-╰────────────────────────
+                    const sub = args[0] ? args[0].toLowerCase() : '';
+                    let targetPage = 1;
+                    if (sub === '1' || sub === 'cinema' || sub === 'movies' || sub === 'movie') targetPage = 2;
+                    else if (sub === '2' || sub === 'fwd' || sub === 'forward' || sub === 'routes') targetPage = 3;
+                    else if (sub === '3' || sub === 'filter' || sub === 'block' || sub === 'protection') targetPage = 4;
+                    else if (sub === '4' || sub === 'vip' || sub === 'subscribers') targetPage = 5;
+                    else if (sub === '5' || sub === 'client' || sub === 'bots' || sub === 'network') targetPage = 6;
+                    else if (sub === '6' || sub === 'dl' || sub === 'download' || sub === 'media') targetPage = 7;
+                    else if (sub === '7' || sub === 'ai' || sub === 'gemini') targetPage = 8;
+                    else if (sub === '8' || sub === 'system' || sub === 'settings' || sub === 'status') targetPage = 9;
 
-📥 *CINEMA & MEDIA*
-• \`${prefix}movie <name>\` : Search & Download 1080p/720p Movie
-• \`${prefix}series <name>\` : Search Web Series & Seasons
-• \`${prefix}dlmovie <name>\` : Direct Movie Downloader
-• \`${prefix}cancel\` : Cancel active download session
-• \`${prefix}stream\` : Reply video for VLC/MX stream link
+                    const ownerDisplayName = config.groupName || (config.ownerNumber ? `Owner (${config.ownerNumber.slice(-4)})` : 'Configured Owner');
 
-🔀 *FORWARDING & ROUTES*
-• \`${prefix}frwd <num/jid>\` : Manual forward (reply to media)
-• \`${prefix}addroute <src> <tgt>\` : Auto-forward route set karein
-• \`${prefix}routes\` : View active forwarding routes
-• \`${prefix}delroute <num>\` : Delete route
-• \`${prefix}clearroutes\` : Clear all routes
+                    // Access check for direct category navigation
+                    const cat = MENU_CONFIG.categories.find(c => c.page === targetPage);
+                    if (cat && cat.ownerOnly && !isOwner) {
+                        await sock.sendMessage(from, { 
+                            text: `🔒 *ACCESS RESTRICTED*\n\nCategory *"${cat.title}"* sirf Bot Admin/Owner ke liye makhsoos hai.\n\n✨ *Public Categories:*\n• Reply *1* ➔ 🎬 Cinema & Movies\n• Reply *6* ➔ 📥 Downloads & Media\n• Reply *7* ➔ 🧠 AI Assistant` 
+                        }, { quoted: msg });
+                        return;
+                    }
 
-🛡️ *FILTERS & PROTECTION*
-• \`${prefix}blocktext\` : Check blocked words, links & posters
-• \`${prefix}blocktext add <text>\` : Block rival text/link
-• \`${prefix}blocktext del <text>\` : Remove blocked text
-• \`${prefix}blocktext posters\` : Toggle poster blocking
-• \`${prefix}blocktext links\` : Toggle competitor links blocking
+                    startMenuSession(sender, from, {
+                        prefix,
+                        isOwner,
+                        ownerName: ownerDisplayName,
+                        page: targetPage
+                    });
 
-👑 *VIP SUBSCRIPTION*
-• \`${prefix}addvip <number> <days>\` : Add VIP member
-• \`${prefix}delvip <number>\` : Remove VIP member
-• \`${prefix}vips\` : List active VIP members
-• \`${prefix}vipstatus\` : Check membership validity
+                    const menuText = renderPageByIndex(targetPage, {
+                        prefix,
+                        isOwner,
+                        ownerName: ownerDisplayName
+                    });
 
-🤖 *CLIENT DEPLOYER (Owner Only)*
-• \`${prefix}deploybot <name> <number>\` : Instant pairing code on WhatsApp
-• \`${prefix}allbots\` : View deployed client bots
-
-⚙️ *SYSTEM*
-• \`${prefix}ping\` : Check bot response speed
-• \`${prefix}status\` : Check RAM & uptime
-• \`${prefix}groups\` : View all group IDs
-
-────────────────────────
-💡 *Tip:* Kisi bhi movie ke liye likhein: \`${prefix}movie Animal\``;
-
-                    await sock.sendMessage(from, { text: menuText }, { quoted: msg });
+                    const sent = await sock.sendMessage(from, { text: menuText }, { quoted: msg });
+                    if (sent?.key) {
+                        setMenuMessageKey(sender, from, sent.key);
+                    }
                     return;
                 }
 
@@ -1940,7 +1965,7 @@ ${streamInfo.streamUrl}
                     return;
                 }
 
-                if (cmd === 'fwd' || cmd === 'forward' || cmd === 'send') {
+                if (cmd === 'fwd' || cmd === 'forward' || cmd === 'frwd' || cmd === 'send') {
                     if (!isQuoted) {
                         await sock.sendMessage(from, {
                             text: `⚠️ *Reply Required!*\n\nJis message ko forward karna hai, usko *Reply (Quote)* karein aur likhein: \`${prefix}fwd\``
