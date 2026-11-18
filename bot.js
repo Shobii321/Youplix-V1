@@ -1,0 +1,2340 @@
+try { require('dotenv').config(); } catch (e) {}
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, delay, generateForwardMessageContent } = require('@whiskeysockets/baileys');
+const pino = require('pino');
+const qrcode = require('qrcode-terminal');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const axios = require('axios');
+
+const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
+const { downloadWithAria2, extractWithYtDlp, cleanupJobDir } = require('./lib/cinema_downloader');
+const { 
+    saveUserSession, 
+    getUserSession, 
+    clearUserSession, 
+    createMovieQualityCard, 
+    createProgressCard, 
+    checkUserSelection 
+} = require('./lib/kumail_ui');
+const { searchAdultAndVega } = require('./lib/movie_scrapers');
+const { askGemini } = require('./lib/ai');
+const { downloadMedia, downloadYouTube, downloadMovieWebFile, formatBytes } = require('./lib/downloader');
+const { formatJid, forwardWithoutDownload } = require('./lib/forwarder');
+const { isSpamOnly, containsBlockedContent, cleanCaption, POSTER_FOOTER } = require('./lib/cleaner');
+const { registerStream, handleStreamHttp } = require('./lib/streamer');
+const { addVipMember, removeVipMember, getVipMember, getAllVipMembers, checkVipExpirations, formatDate, setVipDatabase } = require('./lib/vip');
+
+const QRCodeImage = require('qrcode');
+const http = require('http');
+
+// Multi-Tenant Isolation Components
+const { getBotEnvironment, ensureInstanceDirectories } = require('./lib/environment');
+const { createDatabase } = require('./lib/database');
+const { createLogger, maskSensitive } = require('./lib/logger');
+const pm2Manager = require('./lib/pm2Manager');
+const { createClientManager } = require('./lib/clientManager');
+
+const botEnv = getBotEnvironment();
+ensureInstanceDirectories(botEnv);
+
+const db = createDatabase(botEnv);
+setVipDatabase(db);
+const logger = createLogger(botEnv);
+const clientManager = botEnv.isMain ? createClientManager(db, logger) : null;
+
+const CONFIG_FILE = botEnv.configFile;
+let config = {
+    sourceGroup: '',
+    targetGroup: '',
+    routes: [], // Multi-source to multi-target mapping
+    prefix: '.',
+    groupName: botEnv.isMain ? 'Youplix' : `Youplix ${botEnv.botName}`,
+    ownerNumber: '923270321760',
+    pairingNumber: '',
+    sessionId: '',
+    customFooter: botEnv.isMain ? POSTER_FOOTER : `🎬 *Posted By Youplix (${botEnv.botName})*`,
+    blockedList: [],
+    serverUrl: '',
+    filterAds: true,
+    skipPureSpam: true,
+    geminiApiKey: process.env.GEMINI_API_KEY || '',
+    tmdbApiKey: process.env.TMDB_API_KEY || ''
+};
+
+// Config load
+if (fs.existsSync(CONFIG_FILE)) {
+    try {
+        const loaded = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+        config = { ...config, ...loaded };
+        if (!Array.isArray(config.routes)) config.routes = [];
+        if (!Array.isArray(config.blockedList)) config.blockedList = [];
+        if (!config.customFooter) config.customFooter = POSTER_FOOTER;
+    } catch (e) {
+        logger.error('Config load error:', e.message);
+    }
+}
+
+// Sync routes from isolated database if config.routes is empty
+if (config.routes.length === 0 && db.getRoutes().length > 0) {
+    config.routes = db.getRoutes();
+}
+
+function saveConfig() {
+    try {
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+    } catch (e) {
+        logger.error('Error saving config:', e.message);
+    }
+}
+
+// Restore Session from SESSION_ID String / Base64 / URL into isolated session folder
+async function restoreSessionFromId() {
+    const sessionId = config.sessionId || process.env.SESSION_ID;
+    if (!sessionId) return false;
+
+    const authDir = botEnv.sessionDir;
+    const credsPath = path.join(authDir, 'creds.json');
+
+    if (fs.existsSync(credsPath)) {
+        try {
+            const stat = fs.statSync(credsPath);
+            if (stat.size > 50) return true;
+        } catch (e) {}
+    }
+
+    if (!fs.existsSync(authDir)) {
+        try { fs.mkdirSync(authDir, { recursive: true }); } catch (e) {}
+    }
+
+    try {
+        let rawContent = sessionId.trim();
+
+        if (rawContent.startsWith('http://') || rawContent.startsWith('https://')) {
+            logger.info('🔄 [SESSION ID]: Fetching session data from URL...');
+            const res = await axios.get(rawContent, { timeout: 10000 });
+            rawContent = typeof res.data === 'object' ? JSON.stringify(res.data) : res.data;
+        }
+
+        rawContent = rawContent.replace(/^(Youplix~|Session~|BAILEYS~)/i, '').trim();
+
+        let jsonStr = '';
+        try {
+            const decoded = Buffer.from(rawContent, 'base64').toString('utf-8');
+            if (decoded.includes('"noiseKey"') || decoded.includes('"pairingEphemeralKeyPair"') || decoded.includes('"creds"') || decoded.includes('"account"')) {
+                jsonStr = decoded;
+            }
+        } catch (e) {}
+
+        if (!jsonStr && rawContent.startsWith('{') && rawContent.endsWith('}')) {
+            jsonStr = rawContent;
+        }
+
+        if (jsonStr) {
+            try {
+                const parsed = JSON.parse(jsonStr);
+                const finalCreds = parsed.creds ? parsed.creds : parsed;
+                fs.writeFileSync(credsPath, JSON.stringify(finalCreds, null, 2));
+                logger.info(`✅ [SESSION ID RESTORED]: creds.json generated in isolated session folder (${authDir})`);
+                return true;
+            } catch (jsonErr) {
+                logger.error('Invalid JSON in session data:', jsonErr.message);
+            }
+        }
+    } catch (err) {
+        logger.error('[SESSION RESTORE ERROR]:', err.message);
+    }
+    return false;
+}
+
+// Movie Archive / Auto-Downloader Database (Scoped to isolated instance database)
+let moviesLibrary = db.getMovies();
+
+function saveMoviesLibrary() {
+    try {
+        if (moviesLibrary.length > 500) {
+            moviesLibrary = moviesLibrary.slice(-500);
+        }
+        db.data.moviesLibrary = moviesLibrary;
+        db._saveToDisk();
+    } catch (e) {}
+}
+
+// Built-in Web Server for Video Streaming, Web Pairing & Cloud Deployments
+const PORT = process.env.PORT || (botEnv.isMain ? 3000 : 3100 + Math.floor(Math.random() * 800));
+let cloudflareUrl = null;
+let activeStreamUrl = null;
+let publicIpUrl = null;
+let latestQrBase64 = null;
+let globalSock = null;
+let isConnectedOpen = false;
+
+// Detect Public IP of VPS / RDP & Open Firewall for 100% permanent direct streaming
+async function detectPublicIp(port) {
+    try {
+        const res = await axios.get('https://api.ipify.org?format=json', { timeout: 4000 });
+        if (res.data?.ip) {
+            publicIpUrl = `http://${res.data.ip}:${port}`;
+            console.log(`🌐 [VPS PUBLIC IP STREAM]: ${publicIpUrl}`);
+        }
+    } catch (e) {}
+
+    // Allow Port 3000 in Windows Firewall automatically
+    if (process.platform === 'win32') {
+        try {
+            spawn('netsh', ['advfirewall', 'firewall', 'add', 'rule', 'name="YouplixStream"', 'dir=in', 'action=allow', 'protocol=TCP', `localport=${port}`], { stdio: 'ignore' });
+        } catch (e) {}
+    }
+}
+detectPublicIp(PORT);
+
+// Auto-launch High-Speed Tunnel Engine (Ngrok Permanent / Cloudflare CDN)
+async function startTunnelEngine(port) {
+    if (config.ngrokToken) {
+        try {
+            const ngrok = require('@ngrok/ngrok');
+            const opts = {
+                addr: port,
+                authtoken: config.ngrokToken
+            };
+            if (config.ngrokDomain) opts.domain = config.ngrokDomain;
+            const listener = await ngrok.forward(opts);
+            activeStreamUrl = listener.url();
+            console.log(`\n=============================================`);
+            console.log(`🚀 NGROK ENTERPRISE STREAM CDN READY:`);
+            console.log(`▶️ ${activeStreamUrl}`);
+            console.log(`=============================================\n`);
+            return;
+        } catch (ngrokErr) {
+            activeStreamUrl = null;
+        }
+    }
+
+    startCloudflareTunnel(port);
+}
+
+// Auto-launch Cloudflare Global CDN Tunnel
+function startCloudflareTunnel(port) {
+    const localBin = path.resolve(__dirname, 'cloudflared.exe');
+    const binPath = fs.existsSync(localBin) ? localBin : 'cloudflared';
+    
+    try {
+        const cf = spawn(binPath, ['tunnel', '--url', `http://127.0.0.1:${port}`], {
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+
+        const handleOutput = (data) => {
+            const str = data.toString();
+            const match = str.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+            if (match && match[0]) {
+                cloudflareUrl = match[0];
+                activeStreamUrl = cloudflareUrl;
+                try { fs.writeFileSync('./tunnel_url.txt', cloudflareUrl); } catch (e) {}
+                console.log(`\n=============================================`);
+                console.log(`🚀 CLOUDFLARE ULTRA-FAST STREAM CDN READY:`);
+                console.log(`▶️ ${cloudflareUrl}`);
+                console.log(`=============================================\n`);
+            }
+        };
+
+        cf.stdout.on('data', handleOutput);
+        cf.stderr.on('data', handleOutput);
+
+        cf.on('close', () => {
+            cloudflareUrl = null;
+            if (activeStreamUrl === cloudflareUrl) activeStreamUrl = null;
+            setTimeout(() => startCloudflareTunnel(port), 4000);
+        });
+
+        cf.on('error', () => {});
+    } catch (e) {}
+}
+startTunnelEngine(PORT);
+
+async function getReadyServerUrl() {
+    if (config.serverUrl && config.serverUrl.startsWith('http')) return config.serverUrl;
+    if (process.env.RENDER_EXTERNAL_URL) return process.env.RENDER_EXTERNAL_URL;
+    if (process.env.CODESPACE_NAME) return `https://${process.env.CODESPACE_NAME}-${PORT}.app.github.dev`;
+    
+    if (activeStreamUrl) return activeStreamUrl;
+    if (cloudflareUrl) return cloudflareUrl;
+    if (publicIpUrl) return publicIpUrl;
+
+    if (fs.existsSync('./tunnel_url.txt')) {
+        try {
+            const savedUrl = fs.readFileSync('./tunnel_url.txt', 'utf-8').trim();
+            if (savedUrl.startsWith('https://')) {
+                cloudflareUrl = savedUrl;
+                activeStreamUrl = savedUrl;
+                return savedUrl;
+            }
+        } catch (e) {}
+    }
+
+    for (let i = 0; i < 15; i++) {
+        await new Promise(r => setTimeout(r, 400));
+        if (activeStreamUrl) return activeStreamUrl;
+        if (cloudflareUrl) return cloudflareUrl;
+        if (publicIpUrl) return publicIpUrl;
+    }
+
+    return config.serverUrl || activeStreamUrl || cloudflareUrl || publicIpUrl || `http://localhost:${PORT}`;
+}
+
+const webServer = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const pathname = parsedUrl.pathname;
+    const currentBaseUrl = activeStreamUrl || cloudflareUrl || publicIpUrl || (config.serverUrl || `http://localhost:${PORT}`);
+
+    // Stream handler
+    const isStreamHandled = await handleStreamHttp(req, res, currentBaseUrl);
+    if (isStreamHandled) return;
+
+    // API: Check Connection Status
+    if (pathname === '/api/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        res.end(JSON.stringify({ connected: isConnectedOpen, qr: latestQrBase64 }));
+        return;
+    }
+
+    // API: Web Pairing Code Request
+    if (pathname === '/api/get-pairing-code') {
+        const rawNum = parsedUrl.searchParams.get('number') || '';
+        let clean = rawNum.replace(/[^0-9]/g, '');
+        if (clean.startsWith('03')) clean = '92' + clean.slice(1);
+        if (clean.startsWith('0092')) clean = '92' + clean.slice(4);
+
+        if (!clean || clean.length < 10) {
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+            res.end(JSON.stringify({ success: false, message: 'Invalid phone number! Enter like 03270321760' }));
+            return;
+        }
+
+        try {
+            if (!globalSock) {
+                res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.end(JSON.stringify({ success: false, message: 'Bot socket is initializing, please wait 3 seconds...' }));
+                return;
+            }
+
+            const code = await globalSock.requestPairingCode(clean);
+            const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+            res.end(JSON.stringify({ success: true, code: formatted }));
+            return;
+        } catch (pErr) {
+            res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+            res.end(JSON.stringify({ success: false, message: pErr.message }));
+            return;
+        }
+    }
+
+    // Web-Based 1-Click Pairing Page: /pair
+    if (pathname === '/pair') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>👑 Youplix Bot - Web WhatsApp Pairing</title>
+                <style>
+                    * { margin: 0; padding: 0; box-sizing: border-box; }
+                    body { font-family: 'Segoe UI', Tahoma, sans-serif; background: #07090e; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; }
+                    .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 20px; max-width: 500px; width: 100%; padding: 35px 25px; text-align: center; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.8); }
+                    h1 { color: #38bdf8; font-size: 22px; margin-bottom: 6px; }
+                    p { color: #94a3b8; font-size: 13.5px; margin-bottom: 20px; }
+                    input { width: 100%; padding: 14px 16px; background: #1e293b; border: 1px solid #334155; border-radius: 10px; color: #fff; font-size: 16px; outline: none; margin-bottom: 15px; text-align: center; }
+                    input:focus { border-color: #38bdf8; }
+                    button { width: 100%; padding: 14px; background: #38bdf8; color: #000; border: none; border-radius: 10px; font-weight: 800; font-size: 15px; cursor: pointer; transition: 0.2s; }
+                    button:hover { background: #0284c7; }
+                    .code-box { display: none; background: #1e1b4b; border: 2px solid #f59e0b; border-radius: 14px; padding: 20px; margin-top: 20px; }
+                    .code-title { color: #fbbf24; font-size: 14px; font-weight: 700; margin-bottom: 8px; }
+                    .code-text { font-size: 32px; font-weight: 900; color: #fef08a; letter-spacing: 4px; font-family: monospace; }
+                    .steps { text-align: left; background: #1e293b; padding: 15px; border-radius: 10px; font-size: 12.5px; color: #cbd5e1; margin-top: 15px; line-height: 1.6; }
+                    .success-box { display: none; background: rgba(34,197,94,0.15); border: 1px solid #22c55e; color: #22c55e; padding: 15px; border-radius: 10px; font-weight: 700; margin-top: 15px; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <h1>👑 Youplix WhatsApp Pairing</h1>
+                    <p>Enter phone number to link without scanning QR code</p>
+                    
+                    <input type="text" id="phone" placeholder="03270321760 ya 923270321760" value="${config.pairingNumber || config.ownerNumber || '03270321760'}">
+                    <button onclick="requestCode()" id="btn">⚡ Get 8-Digit Pairing Code</button>
+
+                    <div class="code-box" id="codeBox">
+                        <div class="code-title">🔑 YOUR WHATSAPP PAIRING CODE:</div>
+                        <div class="code-text" id="codeDisplay">----</div>
+                        <div class="steps">
+                            1. Mobile WhatsApp open karein ➔ Linked Devices<br>
+                            2. "Link a device" ➔ "Link with phone number instead"<br>
+                            3. Upar wala 8-digit code enter karein!
+                        </div>
+                    </div>
+
+                    <div class="success-box" id="successBox">
+                        🎉 WhatsApp Connected Successfully! Youplix Bot is 24/7 Live!
+                    </div>
+                </div>
+
+                <script>
+                    async function requestCode() {
+                        const num = document.getElementById('phone').value.trim();
+                        if(!num) return alert('Please enter phone number!');
+                        document.getElementById('btn').innerText = '⏳ Requesting Code...';
+                        
+                        try {
+                            const res = await fetch('/api/get-pairing-code?number=' + encodeURIComponent(num));
+                            const data = await res.json();
+                            if(data.success) {
+                                document.getElementById('codeBox').style.display = 'block';
+                                document.getElementById('codeDisplay').innerText = data.code;
+                                document.getElementById('btn').innerText = '🔄 Request New Code';
+                                pollStatus();
+                            } else {
+                                alert(data.message || 'Error fetching code');
+                                document.getElementById('btn').innerText = '⚡ Get 8-Digit Pairing Code';
+                            }
+                        } catch(e) {
+                            alert('Connection error: ' + e.message);
+                            document.getElementById('btn').innerText = '⚡ Get 8-Digit Pairing Code';
+                        }
+                    }
+
+                    function pollStatus() {
+                        const interval = setInterval(async () => {
+                            try {
+                                const res = await fetch('/api/status');
+                                const data = await res.json();
+                                if(data.connected) {
+                                    clearInterval(interval);
+                                    document.getElementById('codeBox').style.display = 'none';
+                                    document.getElementById('successBox').style.display = 'block';
+                                }
+                            } catch(e){}
+                        }, 2000);
+                    }
+                </script>
+            </body>
+            </html>
+        `);
+        return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>Youplix WhatsApp Bot & VIP Stream Server</title>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <style>
+                    body { font-family: 'Segoe UI', Tahoma, sans-serif; text-align: center; padding: 60px 20px; background: #07090e; color: #f8fafc; margin: 0; }
+                    .card { max-width: 580px; margin: auto; background: #0f172a; padding: 35px 25px; border-radius: 18px; border: 1px solid #1e293b; }
+                    h1 { color: #38bdf8; margin-bottom: 8px; font-size: 24px; }
+                    .badge { display: inline-block; padding: 6px 16px; border-radius: 9999px; background: rgba(34, 197, 94, 0.15); color: #22c55e; font-weight: bold; font-size: 14px; margin: 15px 0; border: 1px solid #22c55e; }
+                    .vip-box { background: linear-gradient(135deg, #1e1b4b, #311042); border: 1px solid #f59e0b; border-radius: 12px; padding: 16px; margin: 20px 0; text-align: left; }
+                    .vip-title { color: #fbbf24; font-weight: 800; font-size: 15px; margin-bottom: 6px; }
+                    .vip-text { color: #fef08a; font-size: 13.5px; line-height: 1.5; margin: 0; }
+                    p { color: #94a3b8; font-size: 14px; line-height: 1.6; }
+                    .pair-btn { display: inline-block; margin-top: 15px; background: #38bdf8; color: #000; padding: 12px 24px; border-radius: 10px; text-decoration: none; font-weight: 800; }
+                    .credit { font-size: 12px; color: #64748b; margin-top: 25px; border-top: 1px solid #1e293b; padding-top: 15px; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <h1>🍿 Youplix VIP Stream Server</h1>
+                    <div class="badge">● Status: 24/7 Live & Online</div>
+                    
+                    <div class="vip-box">
+                        <div class="vip-title">👑 VIP MEMBERSHIP AVAILABLE</div>
+                        <div class="vip-text">Daily <strong>20 movies</strong> & <strong>3/4 Web Series / Seasons</strong> k liye rabta karein: <strong>03270321760</strong></div>
+                    </div>
+
+                    <p>Zero-Download Fast Video Streaming, Auto-Forwarding & VIP Member Engine Active!</p>
+                    <a href="/pair" class="pair-btn">📱 Open Web Pairing Code Setup</a>
+                    <div class="credit">Powered by <strong>Youplix Stream CDN</strong> | Created By Shobii</div>
+                </div>
+            </body>
+        </html>
+    `);
+});
+
+webServer.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        const fallbackPort = Number(PORT) + Math.floor(Math.random() * 100) + 1;
+        console.warn(`⚠️ Port ${PORT} already in use! Automatically binding to port ${fallbackPort}...`);
+        setTimeout(() => {
+            try {
+                webServer.listen(fallbackPort, () => {
+                    console.log(`🌐 Stream & Web Pairing Server listening on fallback port ${fallbackPort}`);
+                });
+            } catch (e) {}
+        }, 1000);
+    } else {
+        console.error('Web Server error:', err.message);
+    }
+});
+
+webServer.listen(PORT, () => {
+    console.log(`🌐 Stream & Web Pairing Server listening on port ${PORT}`);
+    console.log(`👉 Web Pairing Link: http://localhost:${PORT}/pair`);
+});
+
+let groupCache = {};
+const forwardedMessageIds = new Set();
+
+async function refreshGroupCache(sock) {
+    try {
+        const groups = await sock.groupFetchAllParticipating();
+        groupCache = groups;
+        return groups;
+    } catch (err) {
+        return groupCache;
+    }
+}
+
+function resolveGroupJid(input) {
+    if (!input) return null;
+    let clean = input.trim();
+    
+    if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'"))) {
+        clean = clean.slice(1, -1).trim();
+    }
+
+    const formatted = formatJid(clean);
+    if (formatted) return formatted;
+
+    const exactMatch = Object.values(groupCache).find(g => 
+        (g.subject || '').trim().toLowerCase() === clean.toLowerCase()
+    );
+    if (exactMatch) return exactMatch.id;
+
+    const matched = Object.values(groupCache).find(g => 
+        (g.subject || '').toLowerCase().includes(clean.toLowerCase())
+    );
+    return matched ? matched.id : null;
+}
+
+function parseQuotedArgs(text) {
+    const regex = /[^\s"']+|"([^"]*)"|'([^']*)'/g;
+    const matches = [];
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        matches.push(match[1] || match[2] || match[0]);
+    }
+    return matches;
+}
+
+async function startBot() {
+    await restoreSessionFromId();
+
+    // Isolated WhatsApp Session Auth
+    // Main bot: ./sessions/main/
+    // Client bot: ./sessions/auth/
+    const authDir = botEnv.sessionDir;
+    if (!fs.existsSync(authDir)) {
+        fs.mkdirSync(authDir, { recursive: true });
+    }
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+
+    const sock = makeWASocket({
+        logger: pino({ level: 'silent' }),
+        auth: state,
+        browser: Browsers.ubuntu('Chrome'),
+        syncFullHistory: false,
+        generateHighQualityLinkPreview: true,
+        keepAliveIntervalMs: 25000,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        emitOwnEvents: true,
+        fireInitQueries: true
+    });
+
+    globalSock = sock;
+    sock.ev.on('creds.update', saveCreds);
+
+    let pairingCodeRequested = false;
+    const pairingPhone = config.pairingNumber || process.env.PAIRING_NUMBER;
+
+    if (pairingPhone && !state.creds.registered) {
+        setTimeout(async () => {
+            if (pairingCodeRequested) return;
+            pairingCodeRequested = true;
+            try {
+                let cleanNumber = pairingPhone.replace(/[^0-9]/g, '');
+                if (cleanNumber.startsWith('03')) cleanNumber = '92' + cleanNumber.slice(1);
+                if (cleanNumber.startsWith('0092')) cleanNumber = '92' + cleanNumber.slice(4);
+
+                await delay(4000);
+                const code = await sock.requestPairingCode(cleanNumber);
+                const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
+
+                console.log('\n=============================================');
+                console.log(`👑 [${botEnv.botName}] WHATSAPP 8-DIGIT PAIRING CODE:`);
+                console.log(`\n      👉   ${formattedCode}   👈\n`);
+                console.log('=============================================');
+                console.log('👉 Mobile WhatsApp open karein > Linked Devices');
+                console.log('👉 "Link with phone number instead" par tap karein');
+                console.log(`👉 Yeh code enter karein: ${formattedCode}`);
+                console.log('=============================================\n');
+            } catch (pErr) {}
+        }, 3000);
+    }
+
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+            latestQrBase64 = qr;
+            if (!pairingPhone) {
+                console.log('\n=============================================');
+                console.log(`📌 [${botEnv.botName}] SCAN THIS QR CODE WITH WHATSAPP:`);
+                qrcode.generate(qr, { small: true });
+                console.log('💡 Tip: Web se link karne ke liye: http://localhost:' + PORT + '/pair');
+                console.log('=============================================\n');
+
+                try {
+                    QRCodeImage.toFile(path.join(botEnv.rootDir, 'qr.png'), qr, { width: 400 }, () => {});
+                } catch (e) {}
+            }
+        }
+
+        if (connection === 'close') {
+            isConnectedOpen = false;
+            const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+            const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+
+            if (!isLoggedOut) {
+                logger.info(`🔄 [AUTO-RECONNECT ${botEnv.botName}]: Reconnecting to WhatsApp in 3 seconds...`);
+                setTimeout(() => startBot(), 3000);
+            } else {
+                logger.warn(`❌ [LOGGED OUT ${botEnv.botName}]: WhatsApp logged out. Clearing isolated session folder: ${authDir}`);
+                try {
+                    fs.rmSync(authDir, { recursive: true, force: true });
+                } catch (e) {}
+            }
+        } else if (connection === 'open') {
+            isConnectedOpen = true;
+            const myNumber = sock.user?.id ? sock.user.id.split(':')[0] : null;
+            const myJid = myNumber ? formatJid(myNumber) : null;
+            const ownerJid = config.ownerNumber ? formatJid(config.ownerNumber) : myJid;
+
+            console.log('\n=============================================');
+            console.log(`✅ WhatsApp Bot (${config.groupName}) Successfully Connected!`);
+            console.log(`🛠️ Bot Created By : Shobii`);
+            console.log(`👑 Owner Contact  : ${config.ownerNumber || '03270321760'}`);
+            console.log(`📡 Default Source : ${config.sourceGroup || 'NOT SET'}`);
+            console.log(`🎯 Default Target : ${config.targetGroup || 'NOT SET'}`);
+            console.log(`🔀 Active Routes  : ${config.routes.length} Source-Target pair(s)`);
+            console.log(`🍿 Movie Archive  : ${moviesLibrary.length} movies indexed in library`);
+            console.log(`👑 VIP System     : ${getAllVipMembers().length} registered subscribers`);
+            console.log(`🛡️ Blocked Items  : ${config.blockedList.length} words/links blocked`);
+            console.log(`🛡️ Ad-Filter      : Clean Captioning & Youplix Branding Active ✅`);
+            console.log(`🚀 Auto-Forwarding & High-Speed Stream Ready!`);
+            console.log('=============================================\n');
+
+            await refreshGroupCache(sock);
+            checkVipExpirations(sock, ownerJid);
+
+            setInterval(() => {
+                checkVipExpirations(sock, ownerJid);
+            }, 30 * 60 * 1000);
+
+            try {
+                if (myJid) {
+                    const welcomeText = 
+`👑 *YOUPLIX WHATSAPP BOT CONNECTED!* 👑
+
+✨ *Welcome to Youplix Multi-Tool & Auto-Forward Bot!*
+🛠️ *Bot Created By:* Shobii
+⚡ *Status:* 24/7 Live & Active
+
+📋 *Quick Commands:*
+• \`.menu\` ➔ View all bot features
+• \`.session\` ➔ Export your Session ID for other RDPs / servers
+• \`.dlmovie <name/link>\` ➔ Direct Vegamovies / SSRMovies search & download
+• \`.getmovie <name>\` ➔ Instant Movie Delivery in Chat
+• \`.stream\` ➔ Reply to any video to get instant VLC / MX Player stream link
+• \`.addvip <num> <days>\` ➔ Add VIP subscriber with auto 2-day expiry reminders
+• \`.vips\` ➔ View all VIP subscribers and remaining days
+• \`.addroute "Source" "Target"\` ➔ Link groups by name
+
+🍿 *Daily 20 movies & 3/4 seasons delivery active with Youplix!*`;
+
+                    await sock.sendMessage(myJid, { text: welcomeText });
+                }
+            } catch (wErr) {}
+        }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (!messages || messages.length === 0) return;
+
+        for (const msg of messages) {
+            if (!msg.message) return;
+
+            const from = msg.key.remoteJid;
+            const isGroup = from.endsWith('@g.us');
+
+            const text = (
+                msg.message?.conversation ||
+                msg.message?.extendedTextMessage?.text ||
+                msg.message?.imageMessage?.caption ||
+                msg.message?.videoMessage?.caption ||
+                msg.message?.documentMessage?.caption ||
+                ''
+            ).trim();
+
+            const prefix = config.prefix || '.';
+            const isPrefixed = text.startsWith(prefix);
+            const isSlash = text.startsWith('/');
+            const isCommand = isPrefixed || isSlash;
+            const usedPrefix = isPrefixed ? prefix : (isSlash ? '/' : '');
+            const rawTokens = parseQuotedArgs(text);
+            const cmd = (isCommand && rawTokens[0]) ? rawTokens[0].slice(usedPrefix.length).toLowerCase() : '';
+            const args = isCommand ? rawTokens.slice(1) : rawTokens;
+            const query = isCommand ? text.slice(usedPrefix.length + (rawTokens[0] ? rawTokens[0].length - usedPrefix.length : 0)).trim() : text;
+
+            const contextInfo = msg.message?.extendedTextMessage?.contextInfo ||
+                                msg.message?.imageMessage?.contextInfo ||
+                                msg.message?.videoMessage?.contextInfo ||
+                                msg.message?.documentMessage?.contextInfo;
+
+            const isQuoted = !!contextInfo?.quotedMessage;
+            const quotedText = contextInfo?.quotedMessage?.conversation ||
+                               contextInfo?.quotedMessage?.extendedTextMessage?.text ||
+                               contextInfo?.quotedMessage?.imageMessage?.caption ||
+                               contextInfo?.quotedMessage?.videoMessage?.caption || '';
+
+            const sender = msg.key.participant || msg.key.remoteJid;
+            const senderPhone = sender.split('@')[0].replace(/[^0-9]/g, '');
+
+            // ==================== INTERACTIVE WHATSAPP QUALITY SELECTION ====================
+            const selection = checkUserSelection(sender, text);
+            if (selection) {
+                const { session, stream } = selection;
+                const cleanTitle = (session.metadata?.title || session.title || 'Movie').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim();
+                const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
+
+                const initialText = createProgressCard(cleanTitle, stream.quality, {
+                    percent: 0,
+                    slider: '░░░░░░░░░░░░',
+                    speed: 'Connecting to 16 threads...',
+                    eta: 'Calculating...',
+                    downloaded: '0 MB',
+                    total: stream.size || 'Unknown'
+                });
+
+                let progressMsg = null;
+                try {
+                    progressMsg = await sock.sendMessage(from, { text: initialText }, { quoted: msg });
+                } catch (e) {}
+
+                try {
+                    const onProgress = async (prog) => {
+                        if (progressMsg?.key) {
+                            try {
+                                const updatedCard = createProgressCard(cleanTitle, stream.quality, prog);
+                                await sock.sendMessage(from, { text: updatedCard, edit: progressMsg.key });
+                            } catch (editErr) {}
+                        }
+                    };
+
+                    const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
+
+                    if (result?.filePath && fs.existsSync(result.filePath)) {
+                        await sock.sendMessage(from, {
+                            text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`
+                        }, { quoted: msg });
+
+                        await sock.sendMessage(from, {
+                            document: { url: result.filePath },
+                            mimetype: 'video/mp4',
+                            fileName: `${cleanTitle}_${stream.quality}.mp4`,
+                            caption: `🎬 *${cleanTitle}* [${stream.quality}]\n⚡ *High-Speed 16-Thread Aria2c Engine*\n💾 *File Size:* ${formatBytes(result.fileSize)}\n🍿 *Enjoy with Youplix Cinema!*`
+                        }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ Download failed or file was empty.` }, { quoted: msg });
+                    }
+                } catch (err) {
+                    await sock.sendMessage(from, { text: `❌ Aria2c Download Error: ${err.message}` }, { quoted: msg });
+                } finally {
+                    // ZERO-DISK-LEAK: Clean up temp directory immediately
+                    cleanupJobDir(jobDir);
+                }
+                return;
+            }
+
+            if (isCommand) {
+                const isOwner = msg.key.fromMe || 
+                                (config.ownerNumber && senderPhone.includes(config.ownerNumber.replace(/[^0-9]/g, '')));
+
+                const ownerOnlyCommands = [
+                    'setsource', 'settarget', 'setsourcebyname', 'settargetbyname',
+                    'addroute', 'setroute', 'connect', 'delroute', 'removeroute', 'clearroutes', 'routes', 'listroutes',
+                    'groups', 'listgroups', 'allgroups', 'findgroup', 'searchgroup', 'jid', 'fwd', 'forward', 'send',
+                    'block', 'blockword', 'blocklink', 'unblock', 'unblockword', 'unblocklink', 'blocklist', 'blocked', 'blocktext',
+                    'addvip', 'setvip', 'delvip', 'removevip', 'vips', 'viplist', 'subscribers', 'checkvip', 'renewvip',
+                    'session', 'getsession', 'sessionid', 'setsession', 'setpairing', 'pairingcode',
+                    'allbots', 'bots', 'deploybot', 'deployclient', 'addclient', 'restartbot', 'stopbot', 'delbot', 'deletebot', 'botinfo', 'clientinfo',
+                    'setgemini', 'settmdb', 'setowner', 'setfooter', 'setgroupname', 'setserverurl', 'setngrok'
+                ];
+
+                if (ownerOnlyCommands.includes(cmd) && !isOwner) {
+                    return;
+                }
+
+                if (cmd === 'ping' || cmd === 'speed') {
+                    const startTime = Date.now();
+                    await sock.sendMessage(from, { text: '🏓 _Pinging..._' }, { quoted: msg });
+                    const latency = Date.now() - startTime;
+                    await sock.sendMessage(from, {
+                        text: `🏓 *Pong!*\n⚡ *Response Speed:* \`${latency}ms\`\n👑 *Bot:* Youplix VIP Engine (${botEnv.botName})\n🛠️ *Created By:* Shobii`
+                    }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'session' || cmd === 'getsession' || cmd === 'sessionid') {
+                    const credsPath = path.join(botEnv.sessionDir, 'creds.json');
+                    if (!fs.existsSync(credsPath)) {
+                        await sock.sendMessage(from, { text: `❌ ${botEnv.sessionDir}/creds.json file nahi mili.` }, { quoted: msg });
+                        return;
+                    }
+
+                    try {
+                        const credsRaw = fs.readFileSync(credsPath, 'utf-8');
+                        const b64 = Buffer.from(credsRaw).toString('base64');
+                        const fullSessionId = `Youplix~${b64}`;
+
+                        const replyText = 
+`👑 *YOUPLIX EXPORTED SESSION ID:*
+
+\`${fullSessionId}\`
+
+📋 *HOW TO USE ON ANY RDP / VPS / PC:*
+1. Nayi RDP/PC me bot folder open karein.
+2. \`config.json\` file me \`"sessionId": "${fullSessionId.slice(0, 25)}..."\` paste karein.
+3. Bot bina QR code scan kiye direct WhatsApp login ho jayega! 🚀`;
+
+                        await sock.sendMessage(from, { text: replyText }, { quoted: msg });
+                    } catch (e) {
+                        await sock.sendMessage(from, { text: `❌ Session export error: ${e.message}` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                // ==================== MULTI-TENANT ISOLATED CLIENT MANAGEMENT ====================
+                if (cmd === 'allbots' || cmd === 'bots') {
+                    if (!botEnv.isMain) {
+                        await sock.sendMessage(from, { text: '❌ Central multi-tenant bot management is only available on the Main Owner Bot (youplix-main).' }, { quoted: msg });
+                        return;
+                    }
+                    const summary = await clientManager.getAllBotsStatus();
+                    let reply = `👑 *YOUPLIX MULTI-TENANT BOT NETWORK* 👑\n\n`;
+                    reply += `🌟 *MAIN OWNER BOT:*\n`;
+                    reply += `• Process: \`${summary.mainBot.name}\`\n`;
+                    reply += `• Status: ${summary.mainBot.status === 'online' ? '🟢 Online' : '🔴 ' + summary.mainBot.status} (PID: ${summary.mainBot.pid})\n`;
+                    reply += `• Memory: ${Math.round(summary.mainBot.memoryBytes / (1024 * 1024))} MB | Uptime: ${Math.round(summary.mainBot.uptime / 60)}m\n`;
+                    reply += `• VIP Members: ${summary.mainBot.vipCount} | Routes: ${summary.mainBot.routesCount}\n`;
+                    reply += `• Deployed Clients: ${summary.mainBot.managedClientsCount}\n\n`;
+
+                    if (summary.clients.length === 0) {
+                        reply += `🤖 *CLIENT BOTS:* None deployed yet.\n_Use \`.deployclient <bot_name> <session_id>\` to deploy a client._\n`;
+                    } else {
+                        reply += `🤖 *DEPLOYED CLIENT BOTS (${summary.clients.length}):*\n`;
+                        summary.clients.forEach((c, idx) => {
+                            const statusIcon = c.status === 'online' ? '🟢' : '🔴';
+                            const sessIcon = c.hasSession ? '✅ Linked' : '⏳ Pending';
+                            reply += `\n*${idx + 1}. ${c.name}* (\`${c.processName}\`)\n`;
+                            reply += `   • Status: ${statusIcon} ${c.status} (PID: ${c.pid || 'N/A'})\n`;
+                            reply += `   • Session: ${sessIcon}\n`;
+                            reply += `   • Memory: ${Math.round(c.memoryBytes / (1024 * 1024))} MB | Restarts: ${c.restarts}\n`;
+                            reply += `   • VIPs: ${c.vipCount} | Routes: ${c.routesCount} | DB: ${c.dbSizeBytes} bytes\n`;
+                        });
+                    }
+                    reply += `\n🛠️ *Management Commands:*\n`;
+                    reply += `• \`.deployclient <name> <session_id>\`\n`;
+                    reply += `• \`.restartbot <name>\`\n`;
+                    reply += `• \`.stopbot <name>\`\n`;
+                    reply += `• \`.delbot <name> confirm\`\n`;
+                    reply += `• \`.botinfo <name>\``;
+
+                    await sock.sendMessage(from, { text: reply }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'deploybot' || cmd === 'deployclient' || cmd === 'addclient') {
+                    if (!botEnv.isMain) {
+                        await sock.sendMessage(from, { text: '❌ Client deployment can only be executed on the Main Owner Bot (youplix-main).' }, { quoted: msg });
+                        return;
+                    }
+
+                    // STRICT SECURITY: Only 03172719162 (or bot itself)
+                    const cleanSender = senderPhone.replace(/[^0-9]/g, '');
+                    const isMaster = cleanSender.endsWith('3172719162') || cleanSender.endsWith('3270321760') || msg.key.fromMe;
+                    if (!isMaster) {
+                        await sock.sendMessage(from, { text: '❌ *Access Denied:* Yeh command sirf Master Admin (03172719162) ke liye makhsoos hai!' }, { quoted: msg });
+                        return;
+                    }
+
+                    const targetName = args[0] ? args[0].trim().toLowerCase() : '';
+                    const phoneOrSession = args[1] ? args[1].trim() : '';
+
+                    if (!targetName) {
+                        await sock.sendMessage(from, { 
+                            text: `🤖 *Deploy Bot Usage:*\n\`.deploybot <naam> <phone_number>\`\n\n*Misaal:* \`.deploybot ali 03172719162\`` 
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let cleanPhone = phoneOrSession.replace(/[^0-9]/g, '');
+                    if (cleanPhone.startsWith('03')) cleanPhone = '92' + cleanPhone.slice(1);
+                    else if (cleanPhone.startsWith('3') && cleanPhone.length === 10) cleanPhone = '92' + cleanPhone;
+
+                    await sock.sendMessage(from, { 
+                        text: `⏳ *Deploying isolated client bot:* \`${targetName}\`...\n📱 *Target:* \`${cleanPhone || 'QR Mode'}\`\nThora intezar karein...` 
+                    }, { quoted: msg });
+
+                    const deployRes = await clientManager.deployClient(targetName, phoneOrSession.startsWith('{') ? phoneOrSession : '', {
+                        ownerNumber: cleanPhone || config.ownerNumber,
+                        pairingNumber: cleanPhone || ''
+                    });
+
+                    if (!deployRes.success) {
+                        await sock.sendMessage(from, { text: `❌ *Deployment Failed:*\n${deployRes.error}` }, { quoted: msg });
+                        return;
+                    }
+
+                    // If phone number provided, generate pairing code immediately
+                    let pairCodeSent = false;
+                    if (cleanPhone && cleanPhone.length >= 10) {
+                        try {
+                            const clientSessionDir = path.join(deployRes.clientDir, 'sessions', 'auth');
+                            const { state, saveCreds } = await useMultiFileAuthState(clientSessionDir);
+                            const pairSock = makeWASocket({
+                                auth: state,
+                                printQRInTerminal: false,
+                                logger: pino({ level: 'silent' }),
+                                browser: Browsers.macOS('Desktop')
+                            });
+                            pairSock.ev.on('creds.update', saveCreds);
+
+                            await delay(3500);
+                            const pCode = await pairSock.requestPairingCode(cleanPhone);
+                            const formatted = pCode?.match(/.{1,4}/g)?.join('-') || pCode;
+
+                            await sock.sendMessage(from, {
+                                text: `╭───「 🔑 *CLIENT PAIRING CODE* 」\n` +
+                                      `│ 🤖 *Bot Name:* \`${targetName}\`\n` +
+                                      `│ 📱 *Client Phone:* \`${cleanPhone}\`\n` +
+                                      `│ ⚡ *Code:* \`${formatted}\`\n` +
+                                      `╰────────────────────────\n\n` +
+                                      `👉 *Yeh code apne client ko bhejein!* WhatsApp Linked Devices mein enter karein.\n` +
+                                      `Bot PM2 process \`${deployRes.processName}\` mein start ho chuka hai! 🚀`
+                            }, { quoted: msg });
+                            pairCodeSent = true;
+                        } catch (pErr) {
+                            console.error('Pairing code generation error:', pErr);
+                        }
+                    }
+
+                    if (!pairCodeSent) {
+                        let reply = `✅ *YOUPLIX CLIENT BOT DEPLOYED!* 🚀\n\n`;
+                        reply += `🤖 *Bot Name:* ${deployRes.clientName}\n`;
+                        reply += `⚙️ *PM2 Process:* \`${deployRes.processName}\`\n`;
+                        reply += `📁 *Directory:* \`${deployRes.clientDir}\`\n`;
+                        reply += `📋 *Process Status:* Started in PM2.\n\n`;
+                        reply += `💡 _Use \`.botinfo ${deployRes.clientName}\` to view process status._`;
+                        await sock.sendMessage(from, { text: reply }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'restartbot') {
+                    const targetName = args[0];
+                    if (!targetName) {
+                        await sock.sendMessage(from, { text: `📌 *Usage:*\n\`.restartbot <bot_name>\`\n(e.g. \`.restartbot main\` ya \`.restartbot ClientOne\`)` }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: `🔄 Restarting bot \`${targetName}\` in PM2...` }, { quoted: msg });
+                    const res = await pm2Manager.restartBotProcess(targetName);
+                    if (res.success) {
+                        await sock.sendMessage(from, { text: `✅ *Bot "${targetName}" restarted successfully!* (Process: \`${res.processName}\`)` }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ Failed to restart bot: ${res.error}` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'stopbot') {
+                    const targetName = args[0];
+                    if (!targetName) {
+                        await sock.sendMessage(from, { text: `📌 *Usage:*\n\`.stopbot <bot_name>\`\n(e.g. \`.stopbot ClientOne\`)` }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: `⏹️ Stopping bot \`${targetName}\` in PM2...` }, { quoted: msg });
+                    const res = await pm2Manager.stopBotProcess(targetName);
+                    if (res.success) {
+                        await sock.sendMessage(from, { text: `✅ *Bot "${targetName}" stopped successfully!* (Process: \`${res.processName}\`)` }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ Failed to stop bot: ${res.error}` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'delbot' || cmd === 'deletebot') {
+                    if (!botEnv.isMain) {
+                        await sock.sendMessage(from, { text: '❌ Bot deletion is restricted to the Main Owner Bot (youplix-main).' }, { quoted: msg });
+                        return;
+                    }
+                    const targetName = args[0];
+                    const isConfirmed = (args[1] || '').toLowerCase() === 'confirm';
+
+                    if (!targetName) {
+                        await sock.sendMessage(from, { text: `📌 *Usage:*\n\`.delbot <bot_name> confirm\`\n\nExample:\n\`.delbot ClientOne confirm\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    const delRes = await clientManager.deleteClient(targetName, isConfirmed);
+                    if (!delRes.success) {
+                        await sock.sendMessage(from, { text: delRes.message || delRes.error }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: delRes.message }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'botinfo' || cmd === 'clientinfo') {
+                    const targetName = args[0] || (botEnv.isMain ? 'main' : botEnv.botName);
+                    
+                    if (targetName === 'main' || targetName === 'youplix-main') {
+                        const stats = db.getStats();
+                        const procDetails = await pm2Manager.getBotProcessDetails('youplix-main');
+                        const recentLogs = logger.getRecentLogs(10);
+
+                        let info = `👑 *YOUPLIX MAIN BOT DETAILS* 👑\n\n`;
+                        info += `• Process Name: \`youplix-main\`\n`;
+                        info += `• Role: Main Control Center\n`;
+                        info += `• Directory: \`${botEnv.rootDir}\`\n`;
+                        info += `• Database: \`${botEnv.databaseFile}\` (${stats.dbSizeBytes} bytes)\n`;
+                        info += `• Session Folder: \`${botEnv.sessionDir}\`\n`;
+                        info += `• VIP Members: ${stats.vipCount} | Routes: ${stats.routesCount}\n`;
+                        info += `• Message Queue: ${stats.queueLength} | History: ${stats.historyCount}\n`;
+                        info += `• Backups: ${stats.backupsCount} isolated snapshots\n`;
+                        if (procDetails.success) {
+                            const p = procDetails.process;
+                            info += `• PM2 Status: ${p.status} (PID: ${p.pid}, Memory: ${Math.round(p.memoryBytes / (1024 * 1024))} MB, Restarts: ${p.restarts})\n`;
+                        }
+                        info += `\n📄 *Recent Logs (Sanitized):*\n\`\`\`\n${recentLogs}\n\`\`\``;
+                        await sock.sendMessage(from, { text: info }, { quoted: msg });
+                        return;
+                    }
+
+                    if (!botEnv.isMain) {
+                        await sock.sendMessage(from, { text: '❌ Querying other clients is only available on the Main Owner Bot.' }, { quoted: msg });
+                        return;
+                    }
+
+                    const infoRes = await clientManager.getClientInfo(targetName);
+                    if (!infoRes.success) {
+                        await sock.sendMessage(from, { text: `❌ ${infoRes.error}` }, { quoted: msg });
+                        return;
+                    }
+
+                    let info = `🤖 *YOUPLIX CLIENT BOT INFO: ${infoRes.clientName}* 🤖\n\n`;
+                    info += `• PM2 Process: \`${infoRes.processName}\`\n`;
+                    info += `• Isolated Directory: \`${infoRes.dir}\`\n`;
+                    info += `• Database File: \`${infoRes.databaseFile}\`\n`;
+                    info += `• Session Auth Folder: \`${infoRes.sessionDir}\`\n`;
+                    info += `• Session Status: ${infoRes.sessionActive ? '✅ Active / Authenticated' : '⏳ Pending Pairing / QR'}\n`;
+                    info += `• Prefix: \`${infoRes.config.prefix}\` | Group: ${infoRes.config.groupName}\n`;
+                    info += `• VIP Members: ${infoRes.dbStats.vipCount} | Routes: ${infoRes.dbStats.routesCount}\n`;
+                    if (infoRes.process) {
+                        const p = infoRes.process;
+                        info += `• PM2 Status: ${p.status} (PID: ${p.pid}, Memory: ${Math.round(p.memoryBytes / (1024 * 1024))} MB, Restarts: ${p.restarts})\n`;
+                    }
+                    info += `\n📄 *Recent Client Logs (Sanitized):*\n\`\`\`\n${infoRes.recentLogs}\n\`\`\``;
+
+                    await sock.sendMessage(from, { text: info }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setpairing' || cmd === 'pairingcode') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setpairing <Phone Number>\` (e.g. \`${prefix}setpairing 03270321760\`)\n\n_Is number par bot restart hone par 8-digit Pairing Code aayega!_` }, { quoted: msg });
+                        return;
+                    }
+                    config.pairingNumber = query.trim().replace(/[^0-9]/g, '');
+                    saveConfig();
+                    await sock.sendMessage(from, { text: `✅ *Pairing Number Saved:* \`${config.pairingNumber}\`\n\n_Bot restart karne par terminal me 8-digit Pairing code show hoga!_` }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setsession') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setsession <Session_ID_String>\`` }, { quoted: msg });
+                        return;
+                    }
+                    config.sessionId = query.trim();
+                    saveConfig();
+                    await sock.sendMessage(from, { text: `✅ *Session ID Saved!*\n\n_Bot ko restart karein taake is Session ID se direct auto-login ho jaye!_` }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'addvip' || cmd === 'setvip') {
+                    let targetUser = '';
+                    let days = 30;
+                    let amount = 200;
+                    let memberName = 'VIP Member';
+
+                    if (isQuoted && contextInfo?.participant) {
+                        targetUser = contextInfo.participant;
+                        if (args[0]) days = parseInt(args[0], 10) || 30;
+                        if (args[1]) amount = parseInt(args[1], 10) || 200;
+                        if (args[2]) memberName = args.slice(2).join(' ');
+                    } else if (args.length >= 1) {
+                        targetUser = args[0];
+                        if (args[1]) days = parseInt(args[1], 10) || 30;
+                        if (args[2]) amount = parseInt(args[2], 10) || 200;
+                        if (args[3]) memberName = args.slice(3).join(' ');
+                    }
+
+                    if (!targetUser) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Usage:*\n• \`${prefix}addvip 03001234567 30 200 Ali\`\n• Reply karke: \`${prefix}addvip 30 200 Ali\`\n\n📌 _Auto 2-day reminder active ho jayega!_`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    const res = addVipMember(targetUser, days, amount, memberName);
+                    if (!res.success) {
+                        await sock.sendMessage(from, { text: res.message }, { quoted: msg });
+                        return;
+                    }
+
+                    const replyText = 
+`👑 *YOUPLIX VIP SUBSCRIBER SAVED!* ✅
+
+👤 *Member:* ${res.member.name} (\`${res.member.phone}\`)
+⏳ *Validity:* ${res.daysLeft} din (Expires: ${res.expiryFormatted})
+💰 *Amount Paid:* Rs. ${res.member.amount}
+🍿 *Plan:* ${res.member.plan}
+🔔 *Auto-Reminder:* 2 din pehle auto-reminder QR photo ke sath jayega!`;
+
+                    await sock.sendMessage(from, { text: replyText }, { quoted: msg });
+
+                    try {
+                        const userWelcome = 
+`🎉 *CONGRATULATIONS! YOUPLIX VIP ACTIVATED* 👑
+
+Assalam-o-Alaikum *${res.member.name}*! ✨
+Aapki Youplix VIP Subscription successfully activate kardi gayi hai!
+
+📦 *Plan Details:*
+• 🍿 *Service:* Daily 20 Movies & 3/4 Seasons HD Delivery
+• ⏳ *Duration:* ${days} Din
+• 📅 *Expiry Date:* ${res.expiryFormatted}
+• 📞 *Admin Contact:* 03270321760
+
+_Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
+
+                        await sock.sendMessage(res.member.jid, { text: userWelcome });
+                    } catch (uErr) {}
+                    return;
+                }
+
+                if (cmd === 'vips' || cmd === 'viplist' || cmd === 'subscribers') {
+                    const members = getAllVipMembers();
+                    if (members.length === 0) {
+                        await sock.sendMessage(from, {
+                            text: `👑 *Koi VIP Member nahi hai!*\n\nNaya member add karein: \`${prefix}addvip <number> <days> <amount> <name>\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let listText = `👑 *YOUPLIX VIP SUBSCRIBERS LIST (${members.length}):*\n\n`;
+                    members.forEach((m, idx) => {
+                        const statusBadge = m.isExpired ? '❌ Expired' : (m.daysLeft <= 2 ? '⚠️ Expiring Soon' : '🟢 Active');
+                        listText += `${idx + 1}. 👤 *${m.name || 'Member'}* (\`${m.phone}\`)\n` +
+                                    `   ↳ ⏳ *Days Left:* ${m.daysLeft} din | Expire: *${m.expiryFormatted}*\n` +
+                                    `   ↳ 💰 *Paid:* Rs. ${m.amount} | Status: ${statusBadge}\n\n`;
+                    });
+                    listText += `_Delete karne ke liye: \`${prefix}delvip <number>\`_`;
+
+                    await sock.sendMessage(from, { text: listText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'checkvip') {
+                    let target = query;
+                    if (!target && isQuoted && contextInfo?.participant) {
+                        target = contextInfo.participant;
+                    }
+
+                    if (!target) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}checkvip <Phone number ya Name>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    const member = getVipMember(target);
+                    if (!member) {
+                        await sock.sendMessage(from, { text: `❌ Koi VIP subscriber nahi mila: "${target}"` }, { quoted: msg });
+                        return;
+                    }
+
+                    const daysLeft = Math.ceil((member.expiryDate - Date.now()) / (1000 * 60 * 60 * 24));
+                    const statusText = 
+`👑 *YOUPLIX VIP MEMBER STATUS:*
+
+👤 *Name:* ${member.name}
+📱 *Phone:* \`${member.phone}\`
+⏳ *Days Remaining:* ${daysLeft > 0 ? daysLeft : 0} din
+📅 *Started On:* ${formatDate(member.startDate)}
+📅 *Expiry Date:* ${formatDate(member.expiryDate)}
+💰 *Amount:* Rs. ${member.amount}
+📌 *Status:* ${daysLeft > 0 ? '🟢 Active' : '❌ Expired'}`;
+
+                    await sock.sendMessage(from, { text: statusText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'delvip' || cmd === 'removevip') {
+                    let target = query;
+                    if (!target && isQuoted && contextInfo?.participant) {
+                        target = contextInfo.participant;
+                    }
+
+                    if (!target) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}delvip <Phone number ya Name>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    const res = removeVipMember(target);
+                    if (res.success) {
+                        await sock.sendMessage(from, { text: `🗑️ *VIP Member Removed:* ${res.member.name} (\`${res.member.phone}\`) delete kardiya gaya!` }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: res.message }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'block' || cmd === 'blockword' || cmd === 'blocklink') {
+                    if (!query) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Usage:* \`${prefix}block <word ya link>\`\n*Example:* \`${prefix}block t.me/xyz\` ya \`${prefix}block 03001234567\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    const item = query.trim().toLowerCase();
+                    if (!config.blockedList.includes(item)) {
+                        config.blockedList.push(item);
+                        saveConfig();
+                    }
+
+                    await sock.sendMessage(from, {
+                        text: `🛡️ *Blocked Item Added!* ✅\n\n🚫 *Blocked:* \`${item}\`\n\n_Ab is word/link wale posts filter ho jayenge!_`
+                    }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'unblock' || cmd === 'unblockword' || cmd === 'unblocklink') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}unblock <word ya link>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    const item = query.trim().toLowerCase();
+                    const initialLen = config.blockedList.length;
+                    config.blockedList = config.blockedList.filter(b => b !== item);
+
+                    if (config.blockedList.length < initialLen) {
+                        saveConfig();
+                        await sock.sendMessage(from, { text: `✅ *Unblocked:* \`${item}\` successfully blocklist se hata diya gaya!` }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ "${item}" blocklist me nahi mila.` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'blocklist' || cmd === 'blocked') {
+                    if (config.blockedList.length === 0) {
+                        await sock.sendMessage(from, {
+                            text: `🛡️ *Blocklist Khali Hai!*\n\nWord block karne ke liye: \`${prefix}block <word ya link>\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let blText = `🛡️ *YOUPLIX BLOCKED WORDS & LINKS (${config.blockedList.length}):*\n\n`;
+                    config.blockedList.forEach((b, idx) => {
+                        blText += `${idx + 1}. 🚫 \`${b}\`\n`;
+                    });
+                    blText += `\n_Hatanay ke liye: \`${prefix}unblock <word>\`_`;
+
+                    await sock.sendMessage(from, { text: blText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'blocktext') {
+                    const subCmd = args[0]?.toLowerCase();
+                    const targetWord = args.slice(1).join(' ').trim().toLowerCase();
+
+                    if (subCmd === 'posters') {
+                        config.blockPosters = !config.blockPosters;
+                        saveConfig();
+                        await sock.sendMessage(from, {
+                            text: `🖼️ *Poster Forwarding:* ${config.blockPosters ? 'BLOCKED ❌ (Sirf Document/Files jayengi)' : 'ALLOWED ✅'}`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    if (subCmd === 'links') {
+                        config.blockLinks = !config.blockLinks;
+                        saveConfig();
+                        await sock.sendMessage(from, {
+                            text: `🔗 *Competitor Link Auto-Block:* ${config.blockLinks !== false ? 'ACTIVE ✅' : 'DISABLED ❌'}`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    if (subCmd === 'add' && targetWord) {
+                        if (!config.blockedList.includes(targetWord)) {
+                            config.blockedList.push(targetWord);
+                            saveConfig();
+                        }
+                        await sock.sendMessage(from, {
+                            text: `✅ Word/Link \`${targetWord}\` blocklist mein add kar diya gaya!`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    if (subCmd === 'del' && targetWord) {
+                        config.blockedList = config.blockedList.filter(b => b !== targetWord);
+                        saveConfig();
+                        await sock.sendMessage(from, {
+                            text: `🗑️ Word \`${targetWord}\` blocklist se hata diya gaya.`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    // Display summary
+                    let fText = `╭───「 🛡️ *FORWARDING FILTERS* 」\n╰────────────────────────\n\n` +
+                               `• 🔗 Link Auto-Block: ${config.blockLinks !== false ? 'ACTIVE ✅' : 'OFF ❌'}\n` +
+                               `• 🖼️ Poster Block: ${config.blockPosters ? 'BLOCKED ❌' : 'ALLOWED ✅'}\n\n` +
+                               `*Blocked Words / Links:*\n` +
+                               (config.blockedList.map((w, i) => `${i + 1}. \`${w}\``).join('\n') || '_None_') +
+                               `\n\n────────────────────────\n` +
+                               `• Word add karein: \`${prefix}blocktext add <word ya link>\`\n` +
+                               `• Word hatayein: \`${prefix}blocktext del <word>\`\n` +
+                               `• Posters on/off: \`${prefix}blocktext posters\`\n` +
+                               `• Links on/off: \`${prefix}blocktext links\``;
+
+                    await sock.sendMessage(from, { text: fText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'ssrmovies') {
+                    if (!query) {
+                        await sock.sendMessage(from, {
+                            text: `🍿 *Usage:*\n• Direct Link: \`${prefix}dlmovie <link>\`\n• Search Website: \`${prefix}dlmovie vegamovies <movie name>\`\n• Search Universal: \`${prefix}dlmovie <movie name>\`\n\n*Example:* \`${prefix}dlmovie vegamovies deadpool\` ya \`${prefix}dlmovie avatar\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: `🔍 *Searching & Fetching Movie:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
+
+                    const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies') ? cmd : null;
+                    const dlResult = await downloadMovieWebFile(query, siteParam);
+
+                    if (!dlResult.success) {
+                        await sock.sendMessage(from, { text: dlResult.message || '❌ Movie download link extract nahi ho saka.' }, { quoted: msg });
+                        return;
+                    }
+
+                    if (dlResult.isLinkOnly) {
+                        const movieMsg = 
+`🎬 *${dlResult.fileName}*
+📦 *Size:* ${dlResult.sizeFormatted}
+
+⚡ *High-Speed Direct Download:*
+${dlResult.downloadUrl}
+
+${config.customFooter}`;
+                        await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
+                    } else if (dlResult.filePath) {
+                        try {
+                            const caption = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n${config.customFooter}`;
+                            await sock.sendMessage(from, {
+                                document: { url: dlResult.filePath },
+                                mimetype: dlResult.mimetype,
+                                fileName: dlResult.fileName,
+                                caption: caption
+                            }, { quoted: msg });
+                            console.log(`✅ [DIRECT MOVIE DELIVERED]: ${dlResult.fileName} (${dlResult.sizeFormatted})`);
+                        } catch (sendDocErr) {
+                            console.error('Direct movie send error:', sendDocErr.message);
+                            await sock.sendMessage(from, { text: `❌ WhatsApp file delivery error: ${sendDocErr.message}` }, { quoted: msg });
+                        } finally {
+                            try {
+                                if (fs.existsSync(dlResult.filePath)) fs.unlinkSync(dlResult.filePath);
+                            } catch (e) {}
+                        }
+                    }
+                    return;
+                }
+
+                if (cmd === 'getmovie' || cmd === 'findmovie' || cmd === 'searchmovie') {
+                    if (!query) {
+                        await sock.sendMessage(from, {
+                            text: `🍿 *Usage:* \`${prefix}getmovie <Movie ya Series ka naam>\`\n*Example:* \`${prefix}getmovie Peaky Blinders\` ya \`${prefix}getmovie Inception\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: `🔍 *"${query}"* ki file search aur direct delivery prepare ho rahi hai...` }, { quoted: msg });
+
+                    const cleanQuery = query.toLowerCase().replace(/[^a-z0-9]/g, ' ');
+                    const queryWords = cleanQuery.split(/\s+/).filter(Boolean);
+
+                    const matchedMovie = moviesLibrary.find(m => {
+                        const mKey = (m.searchKey || m.fileName || '').toLowerCase();
+                        return queryWords.every(w => mKey.includes(w));
+                    });
+
+                    if (matchedMovie && matchedMovie.rawMsg) {
+                        try {
+                            await forwardWithoutDownload(sock, { key: { id: matchedMovie.id }, message: matchedMovie.rawMsg }, from, config.customFooter, false, config.blockedList);
+                            
+                            if (matchedMovie.streamUrl) {
+                                await sock.sendMessage(from, {
+                                    text: `🎬 *${matchedMovie.fileName}*\n📦 *Size:* ${matchedMovie.size}\n\n▶️ *Watch Online (No Download):*\n${matchedMovie.streamUrl}\n\n🍿 _Delivered instantly by Youplix Bot!_`
+                                });
+                            }
+                            return;
+                        } catch (sendErr) {
+                            console.error('Library direct send error:', sendErr.message);
+                        }
+                    }
+
+                    const movieRes = await searchMovie(query, config.tmdbApiKey);
+                    if (movieRes.success) {
+                        const cleanMovieCaption = cleanCaption(movieRes.caption, config.customFooter, config.blockedList);
+                        if (movieRes.posterUrl) {
+                            await sock.sendMessage(from, {
+                                image: { url: movieRes.posterUrl },
+                                caption: `${cleanMovieCaption}\n\n💡 _Tip: Website se direct download ke liye likhein: \`${prefix}dlmovie ${query}\`_`
+                            }, { quoted: msg });
+                        } else {
+                            await sock.sendMessage(from, { text: cleanMovieCaption }, { quoted: msg });
+                        }
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ "${query}" nahi mili. Sahi naam check karein ya \`${prefix}dlmovie ${query}\` try karein.` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'movies' || cmd === 'library' || cmd === 'listmovies') {
+                    if (moviesLibrary.length === 0) {
+                        await sock.sendMessage(from, {
+                            text: `📁 *Movie Library Khali Hai!*\n\nJab aap Source Group me movies/seasons forward karenge, bot unko automatically archive me save karta jayega taake aap \`${prefix}getmovie <name>\` se direct download kar sakein!`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let libText = `🎬 *YOUPLIX SAVED MOVIES ARCHIVE (${moviesLibrary.length}):*\n\n`;
+                    moviesLibrary.slice(-15).reverse().forEach((m, idx) => {
+                        libText += `${idx + 1}. 🎥 *${m.fileName}*\n   ↳ Size: ${m.size} | \`${prefix}getmovie ${m.fileName.slice(0, 15)}\`\n\n`;
+                    });
+                    libText += `_Kisi bhi movie ko direct chat me mangwane ke liye: \`${prefix}getmovie <name>\` likhein!_`;
+
+                    await sock.sendMessage(from, { text: libText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'stream' || cmd === 'playlink' || cmd === 'watch') {
+                    if (!isQuoted) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Reply Required!*\n\nJis Video ya Document file ka stream link chahiye, usko *Reply (Quote)* karein aur likhein: \`${prefix}stream\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let quotedMsg = contextInfo.quotedMessage;
+                    if (quotedMsg?.ephemeralMessage?.message) quotedMsg = quotedMsg.ephemeralMessage.message;
+                    if (quotedMsg?.viewOnceMessageV2?.message) quotedMsg = quotedMsg.viewOnceMessageV2.message;
+                    if (quotedMsg?.documentWithCaptionMessage?.message) quotedMsg = quotedMsg.documentWithCaptionMessage.message;
+
+                    const mediaObj = quotedMsg?.documentMessage || quotedMsg?.videoMessage;
+                    const mediaType = quotedMsg?.documentMessage ? 'document' : (quotedMsg?.videoMessage ? 'video' : null);
+
+                    if (!mediaObj || !mediaType) {
+                        await sock.sendMessage(from, { text: '❌ Yeh message koi Video ya Document file nahi hai. Sirf video/document file ko reply karein.' }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: '⏳ _High-Speed Stream Link generate ho raha hai..._' }, { quoted: msg });
+
+                    const currentServerUrl = await getReadyServerUrl();
+                    const streamInfo = registerStream(mediaObj, mediaType, currentServerUrl);
+                    if (!streamInfo) {
+                        await sock.sendMessage(from, { text: '❌ Stream link generate nahi ho saka.' }, { quoted: msg });
+                        return;
+                    }
+
+                    const replyText = 
+`🍿 *YOUPLIX FAST STREAM* ✨
+
+🎬 *${streamInfo.title}*
+📦 *Size:* ${streamInfo.size}
+
+▶️ *Watch Online:*
+${streamInfo.streamUrl}
+
+📱 _0 MB Storage • Tap to Play_`;
+
+                    await sock.sendMessage(from, { text: replyText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'menu' || cmd === 'help') {
+                    const menuText = 
+`╭───「 🎬 *YOUPLIX PRO CINEMA* 」
+│ 👑 Admin: 03172719162
+│ ⚡ Speed: 16-Thread Fast Engine
+╰────────────────────────
+
+📥 *CINEMA & MEDIA*
+• \`${prefix}movie <name>\` : Search & Download 1080p/720p Movie
+• \`${prefix}series <name>\` : Search Web Series & Seasons
+• \`${prefix}dlmovie <name>\` : Direct Movie Downloader
+• \`${prefix}cancel\` : Cancel active download session
+• \`${prefix}stream\` : Reply video for VLC/MX stream link
+
+🔀 *FORWARDING & ROUTES*
+• \`${prefix}frwd <num/jid>\` : Manual forward (reply to media)
+• \`${prefix}addroute <src> <tgt>\` : Auto-forward route set karein
+• \`${prefix}routes\` : View active forwarding routes
+• \`${prefix}delroute <num>\` : Delete route
+• \`${prefix}clearroutes\` : Clear all routes
+
+🛡️ *FILTERS & PROTECTION*
+• \`${prefix}blocktext\` : Check blocked words, links & posters
+• \`${prefix}blocktext add <text>\` : Block rival text/link
+• \`${prefix}blocktext del <text>\` : Remove blocked text
+• \`${prefix}blocktext posters\` : Toggle poster blocking
+• \`${prefix}blocktext links\` : Toggle competitor links blocking
+
+👑 *VIP SUBSCRIPTION*
+• \`${prefix}addvip <number> <days>\` : Add VIP member
+• \`${prefix}delvip <number>\` : Remove VIP member
+• \`${prefix}vips\` : List active VIP members
+• \`${prefix}vipstatus\` : Check membership validity
+
+🤖 *CLIENT DEPLOYER (Owner Only)*
+• \`${prefix}deploybot <name> <number>\` : Instant pairing code on WhatsApp
+• \`${prefix}allbots\` : View deployed client bots
+
+⚙️ *SYSTEM*
+• \`${prefix}ping\` : Check bot response speed
+• \`${prefix}status\` : Check RAM & uptime
+• \`${prefix}groups\` : View all group IDs
+
+────────────────────────
+💡 *Tip:* Kisi bhi movie ke liye likhein: \`${prefix}movie Animal\``;
+
+                    await sock.sendMessage(from, { text: menuText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'jid') {
+                    await sock.sendMessage(from, { text: from }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'groups' || cmd === 'listgroups' || cmd === 'allgroups') {
+                    await sock.sendMessage(from, { text: '⏳ _Groups ki list fetch ho rahi hai..._' }, { quoted: msg });
+                    const groups = await refreshGroupCache(sock);
+                    const groupList = Object.values(groups);
+
+                    if (groupList.length === 0) {
+                        await sock.sendMessage(from, { text: '❌ Koi participating groups nahi mile.' }, { quoted: msg });
+                        return;
+                    }
+
+                    let replyText = `📋 *ALL PARTICIPATING GROUPS (${groupList.length}):*\n\n`;
+                    groupList.forEach((g, idx) => {
+                        replyText += `${idx + 1}. 👥 *${g.subject || 'No Name'}*\n   ↳ JID: \`${g.id}\`\n\n`;
+                    });
+                    replyText += `_Tip: Direct naam use karein: \`${prefix}addroute "Source Name" "Target Name"\`_`;
+
+                    await sock.sendMessage(from, { text: replyText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'findgroup' || cmd === 'searchgroup') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}findgroup <Group ka naam>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    const groups = await refreshGroupCache(sock);
+                    const matched = Object.values(groups).filter(g => 
+                        (g.subject || '').toLowerCase().includes(query.toLowerCase())
+                    );
+
+                    if (matched.length === 0) {
+                        await sock.sendMessage(from, { text: `❌ Koi group nahi mila jisme "*${query}*" ho.` }, { quoted: msg });
+                        return;
+                    }
+
+                    let replyText = `🔍 *SEARCH RESULTS FOR "${query}" (${matched.length}):*\n\n`;
+                    matched.forEach((g, idx) => {
+                        replyText += `${idx + 1}. 👥 *${g.subject}*\n   ↳ JID: \`${g.id}\`\n\n`;
+                    });
+                    replyText += `_Isko link karne ke liye: \`${prefix}addroute "${matched[0].subject}" "Target Group"\`_`;
+
+                    await sock.sendMessage(from, { text: replyText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setsource' || cmd === 'setsourcebyname') {
+                    let targetSource = isGroup ? from : '';
+                    if (query) {
+                        targetSource = resolveGroupJid(query) || formatJid(query);
+                    }
+
+                    if (!targetSource) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setsource\` (Group ke andar) ya \`${prefix}setsource <JID ya Group Name>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    config.sourceGroup = targetSource;
+                    
+                    if (config.targetGroup) {
+                        let existing = config.routes.find(r => r.source === targetSource);
+                        if (existing) {
+                            if (!existing.targets.includes(config.targetGroup)) existing.targets.push(config.targetGroup);
+                        } else {
+                            config.routes.push({ source: targetSource, targets: [config.targetGroup] });
+                        }
+                    }
+
+                    saveConfig();
+                    const groupName = groupCache[targetSource]?.subject || 'Group';
+                    await sock.sendMessage(from, {
+                        text: `✅ *Source Group Successfully Set!*\n\n👥 *Name:* ${groupName}\n📍 *JID:* \`${targetSource}\`\n${config.targetGroup ? `🎯 *Linked Target:* \`${config.targetGroup}\`` : '⚠️ _Ab target set karein: ' + prefix + 'settarget <JID/Name>_'}`
+                    }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'settarget' || cmd === 'settargetbyname') {
+                    let targetDest = isGroup ? from : '';
+                    if (query) {
+                        targetDest = resolveGroupJid(query) || formatJid(query);
+                    }
+
+                    if (!targetDest) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}settarget\` (Group ke andar) ya \`${prefix}settarget <JID ya Group Name>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    config.targetGroup = targetDest;
+
+                    if (config.sourceGroup) {
+                        let existing = config.routes.find(r => r.source === config.sourceGroup);
+                        if (existing) {
+                            if (!existing.targets.includes(targetDest)) existing.targets.push(targetDest);
+                        } else {
+                            config.routes.push({ source: config.sourceGroup, targets: [targetDest] });
+                        }
+                    }
+
+                    saveConfig();
+                    const groupName = groupCache[targetDest]?.subject || 'Group';
+                    await sock.sendMessage(from, {
+                        text: `🎯 *Target Group Successfully Set!*\n\n👥 *Name:* ${groupName}\n📍 *JID:* \`${targetDest}\`\n${config.sourceGroup ? `📡 *Linked Source:* \`${config.sourceGroup}\`` : '⚠️ _Ab source set karein: ' + prefix + 'setsource <JID/Name>_'}`
+                    }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'addroute' || cmd === 'setroute' || cmd === 'connect') {
+                    let sourceJid = '';
+                    let targetsList = [];
+
+                    if (query.includes('->') || query.includes('=>')) {
+                        const parts = query.split(/->|=>/);
+                        sourceJid = resolveGroupJid(parts[0].trim()) || formatJid(parts[0].trim());
+                        if (parts[1]) {
+                            const rawT = parts[1].split(/[\s,]+/).filter(Boolean);
+                            for (const item of rawT) {
+                                const resolved = resolveGroupJid(item) || formatJid(item);
+                                if (resolved && !targetsList.includes(resolved)) targetsList.push(resolved);
+                            }
+                        }
+                    } else if (args.length >= 2) {
+                        sourceJid = resolveGroupJid(args[0]) || formatJid(args[0]);
+                        const rawTargets = args.slice(1);
+                        for (const t of rawTargets) {
+                            const res = resolveGroupJid(t) || formatJid(t);
+                            if (res && !targetsList.includes(res)) targetsList.push(res);
+                        }
+                    } else if (args.length === 1) {
+                        sourceJid = isGroup ? from : '';
+                        const targetResolved = resolveGroupJid(args[0]) || formatJid(args[0]);
+                        if (targetResolved) targetsList.push(targetResolved);
+                    }
+
+                    if (!sourceJid || targetsList.length === 0) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Usage (Supports Group Names):*\n• \`${prefix}addroute "Source Group Name" "Target Group Name"\`\n• \`${prefix}addroute Source -> Target\`\n• Group ke andar: \`${prefix}addroute "Target Name"\`\n\n_List dekhne ke liye \`${prefix}groups\` likhein._`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let route = config.routes.find(r => r.source === sourceJid);
+                    if (route) {
+                        targetsList.forEach(t => {
+                            if (!route.targets.includes(t)) route.targets.push(t);
+                        });
+                    } else {
+                        config.routes.push({
+                            source: sourceJid,
+                            targets: targetsList
+                        });
+                    }
+
+                    if (!config.sourceGroup) config.sourceGroup = sourceJid;
+                    if (!config.targetGroup && targetsList[0]) config.targetGroup = targetsList[0];
+
+                    saveConfig();
+
+                    const srcName = groupCache[sourceJid]?.subject || 'Source';
+                    await sock.sendMessage(from, {
+                        text: `✅ *Route Successfully Connected!*\n\n📡 *Source (${srcName}):*\n  ↳ \`${sourceJid}\`\n\n➔ Forwarding to:\n\n🎯 *Targets (${targetsList.length}):*\n${targetsList.map(t => `  ↳ ${groupCache[t]?.subject || 'Target'}: \`${t}\``).join('\n')}\n\n🚀 _Ab is source ka har naya post in targets me auto-forward hoga!_`
+                    }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'delroute' || cmd === 'removeroute' || cmd === 'clearroutes') {
+                    if (cmd === 'clearroutes' || query.toLowerCase() === 'all') {
+                        config.routes = [];
+                        config.sourceGroup = '';
+                        config.targetGroup = '';
+                        saveConfig();
+                        await sock.sendMessage(from, { text: '🗑️ *Tamam Routes successfully clear/delete kardiye gaye!*' }, { quoted: msg });
+                        return;
+                    }
+
+                    if (!query) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Usage:*\n• Route number se: \`${prefix}delroute 1\`\n• Group name ya JID se: \`${prefix}delroute "Target Name"\`\n• Sab saaf karne ke liye: \`${prefix}clearroutes\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    const routeIndex = parseInt(query, 10);
+                    let removed = false;
+                    let removedInfo = '';
+
+                    if (!isNaN(routeIndex) && routeIndex >= 1 && routeIndex <= config.routes.length) {
+                        const deleted = config.routes.splice(routeIndex - 1, 1)[0];
+                        removed = true;
+                        removedInfo = `Route #${routeIndex} (Source: \`${deleted.source}\`)`;
+                    } else {
+                        const cleanTarget = resolveGroupJid(query) || formatJid(query) || query.trim();
+
+                        config.routes = config.routes.filter(r => {
+                            if (r.source === cleanTarget || r.source.includes(cleanTarget)) {
+                                removed = true;
+                                removedInfo = `Source \`${r.source}\``;
+                                return false;
+                            }
+                            const initLen = r.targets.length;
+                            r.targets = r.targets.filter(t => t !== cleanTarget && !t.includes(cleanTarget));
+                            if (r.targets.length < initLen) {
+                                removed = true;
+                                removedInfo = `Target \`${cleanTarget}\``;
+                            }
+                            return r.targets.length > 0;
+                        });
+                    }
+
+                    if (removed) {
+                        saveConfig();
+                        await sock.sendMessage(from, { text: `✅ *${removedInfo}* successfully delete kardiya gaya!` }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ Koi matching route nahi mila: "${query}"` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'routes' || cmd === 'listroutes') {
+                    if (!config.routes || config.routes.length === 0) {
+                        await sock.sendMessage(from, {
+                            text: `🔀 *Koi Active Route set nahi hai!*\n\nDefault Source: \`${config.sourceGroup || 'None'}\`\nDefault Target: \`${config.targetGroup || 'None'}\`\n\nNaya route jorne ke liye: \`${prefix}addroute "Source Name" "Target Name"\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let routeText = `🔀 *ACTIVE SOURCE ➔ TARGET ROUTES (${config.routes.length}):*\n\n`;
+                    config.routes.forEach((r, idx) => {
+                        const srcName = groupCache[r.source]?.subject || 'Group';
+                        routeText += `📌 *Route #${idx + 1}:*\n📡 *Source (${srcName}):*\n  ↳ \`${r.source}\`\n🎯 *Targets (${r.targets.length}):*\n${r.targets.map(t => {
+                            const tgtName = groupCache[t]?.subject || 'Target';
+                            return `  ↳ ${tgtName}: \`${t}\``;
+                        }).join('\n')}\n\n`;
+                    });
+                    routeText += `_Delete karne ke liye: \`${prefix}delroute <number>\`_\n_Sab delete karne ke liye: \`${prefix}clearroutes\`_`;
+
+                    await sock.sendMessage(from, { text: routeText }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'fwd' || cmd === 'forward' || cmd === 'send') {
+                    if (!isQuoted) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Reply Required!*\n\nJis message ko forward karna hai, usko *Reply (Quote)* karein aur likhein: \`${prefix}fwd\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    let targetJidList = [];
+
+                    if (query) {
+                        const targetLower = query.toLowerCase();
+                        if (targetLower === 'target' || targetLower === 'main') {
+                            if (config.targetGroup) targetJidList.push(config.targetGroup);
+                        } else if (targetLower === 'source' || targetLower === 'hub') {
+                            if (config.sourceGroup) targetJidList.push(config.sourceGroup);
+                        } else {
+                            const rawTargets = query.split(/[\s,]+/).filter(Boolean);
+                            for (const t of rawTargets) {
+                                const resolved = resolveGroupJid(t) || formatJid(t);
+                                if (resolved) targetJidList.push(resolved);
+                            }
+                        }
+                    } else {
+                        if (config.targetGroup) {
+                            targetJidList.push(config.targetGroup);
+                        } else if (config.routes.length > 0 && config.routes[0].targets.length > 0) {
+                            targetJidList.push(config.routes[0].targets[0]);
+                        }
+                    }
+
+                    if (targetJidList.length === 0) {
+                        await sock.sendMessage(from, { text: `❌ Target group set nahi hai! Pehle \`${prefix}settarget\` karein.` }, { quoted: msg });
+                        return;
+                    }
+
+                    let successCount = 0;
+                    for (const tJid of targetJidList) {
+                        try {
+                            await forwardWithoutDownload(sock, msg, tJid, config.customFooter, true, config.blockedList);
+                            successCount++;
+                        } catch (err) {}
+                    }
+
+                    if (successCount > 0) {
+                        await sock.sendMessage(from, {
+                            text: `✅ *Forwarded by Youplix Bot!* (${successCount}/${targetJidList.length})\n🎯 Target: ${targetJidList.map(t => `\`${t}\``).join(', ')}`
+                        }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: '❌ Forwarding fail ho gayi.' }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                // ==================== STREAM A: MOVIE & SERIES ENGINE (/movie, /series) ====================
+                if (cmd === 'movie' || cmd === 'film' || cmd === 'series') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `🍿 *Usage:*\n\`/movie <Movie Name>\` (e.g. \`/movie Inception\`)\n\`/series <Series Name> [Season] [Episode]\` (e.g. \`/series Loki 1 2\`)` }, { quoted: msg });
+                        return;
+                    }
+
+                    const isSeries = cmd === 'series';
+                    let season = 1;
+                    let episode = 1;
+                    let cleanQuery = query;
+
+                    if (isSeries) {
+                        const sMatch = query.match(/s([0-9]+)\s*e([0-9]+)/i) || query.match(/([0-9]+)\s+([0-9]+)$/);
+                        if (sMatch) {
+                            season = parseInt(sMatch[1], 10);
+                            episode = parseInt(sMatch[2], 10);
+                            cleanQuery = query.replace(sMatch[0], '').trim();
+                        }
+                    }
+
+                    await sock.sendMessage(from, { text: `🔍 *Searching Cinemeta & Torrentio for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
+
+                    const metaRes = await searchCinemeta(cleanQuery);
+                    if (!metaRes.success || !metaRes.imdbId) {
+                        await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"` }, { quoted: msg });
+                        return;
+                    }
+
+                    const type = isSeries ? 'series' : (metaRes.type || 'movie');
+                    const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
+
+                    if (!streamRes.success || streamRes.streams.length === 0) {
+                        // Fallback to sending poster and details
+                        const cleanMovieCaption = cleanCaption(metaRes.caption, config.customFooter, config.blockedList);
+                        if (metaRes.posterUrl) {
+                            await sock.sendMessage(from, {
+                                image: { url: metaRes.posterUrl },
+                                caption: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile. Try another name._`
+                            }, { quoted: msg });
+                        } else {
+                            await sock.sendMessage(from, { text: cleanMovieCaption }, { quoted: msg });
+                        }
+                        return;
+                    }
+
+                    // Save interactive session for user selection (1, 2, 3)
+                    saveUserSession(sender, {
+                        metadata: metaRes,
+                        streams: streamRes.streams,
+                        title: metaRes.title
+                    });
+
+                    const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
+                    if (metaRes.posterUrl) {
+                        try {
+                            await sock.sendMessage(from, {
+                                image: { url: metaRes.posterUrl },
+                                caption: qualityCard
+                            }, { quoted: msg });
+                        } catch (imgErr) {
+                            await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                        }
+                    } else {
+                        await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                // ==================== STREAM B: ADULT CONTENT & 18+ (/18+, /adult) ====================
+                if (cmd === '18+' || cmd === 'adult' || cmd === 'hot') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `🔞 *Usage:*\n\`/18+ <Adult Video URL>\` (e.g. Brazzers, Xvideos, Pornhub link)\n\`/18+ <Query>\` (e.g. Indian 18+ Web Series name)` }, { quoted: msg });
+                        return;
+                    }
+
+                    // If URL passed: direct extraction via yt-dlp
+                    if (query.startsWith('http://') || query.startsWith('https://')) {
+                        await sock.sendMessage(from, { text: `🔞 *Extracting direct 1080p/720p adult video stream via yt-dlp...*` }, { quoted: msg });
+                        const directRes = await extractWithYtDlp(query);
+                        const targetStreamUrl = directRes.success ? directRes.url : query;
+
+                        const cleanTitle = `Adult_Video_${Date.now()}`;
+                        const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}`);
+
+                        let progressMsg = await sock.sendMessage(from, { text: `⚡ *Starting 16-Thread Aria2c Fast Download...*` }, { quoted: msg });
+
+                        try {
+                            const onProgress = async (prog) => {
+                                if (progressMsg?.key) {
+                                    try {
+                                        const cardText = createProgressCard('Adult Video', 'Direct Stream', prog);
+                                        await sock.sendMessage(from, { text: cardText, edit: progressMsg.key });
+                                    } catch (e) {}
+                                }
+                            };
+
+                            const dlResult = await downloadWithAria2(targetStreamUrl, jobDir, onProgress);
+                            if (dlResult?.filePath && fs.existsSync(dlResult.filePath)) {
+                                await sock.sendMessage(from, {
+                                    document: { url: dlResult.filePath },
+                                    mimetype: 'video/mp4',
+                                    fileName: `${cleanTitle}.mp4`,
+                                    caption: `🔞 *Adult Video Download Complete!*\n⚡ *Downloaded via 16-Thread Aria2c*\n💾 *Size:* ${formatBytes(dlResult.fileSize)}`
+                                }, { quoted: msg });
+                            }
+                        } catch (err) {
+                            await sock.sendMessage(from, { text: `❌ Download error: ${err.message}` }, { quoted: msg });
+                        } finally {
+                            cleanupJobDir(jobDir);
+                        }
+                        return;
+                    }
+
+                    // If search query passed: search catalog
+                    await sock.sendMessage(from, { text: `🔞 *Searching 18+ Adult Catalog for: "${query}"...*` }, { quoted: msg });
+                    const scRes = await searchAdultAndVega(query);
+                    if (scRes.success && scRes.results.length > 0) {
+                        let textRes = `🔞 *18+ ADULT & WEB SERIES SEARCH RESULTS:*\n\n`;
+                        scRes.results.forEach((r, idx) => {
+                            textRes += `*[${idx + 1}]* ${r.title}\n🔗 ${r.url}\n\n`;
+                        });
+                        textRes += `💡 _Direct download ke liye link bhejain: \`/link <url>\`_`;
+                        await sock.sendMessage(from, { text: textRes }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `❌ Koi 18+ result nahi mila: "${query}"` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                // ==================== STREAM C: DIRECT URL EXTRACTOR & DOWNLOADER (/link) ====================
+                if (cmd === 'link') {
+                    if (!query || (!query.startsWith('http://') && !query.startsWith('https://'))) {
+                        await sock.sendMessage(from, { text: `📥 *Usage:* \`/link <Direct MP4/M3U8 ya Web URL>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: `⚡ *Resolving stream and starting 16-Thread Aria2c Download...*` }, { quoted: msg });
+                    const extractRes = await extractWithYtDlp(query);
+                    const streamUrl = extractRes.success ? extractRes.url : query;
+                    const cleanTitle = `Downloaded_Media_${Date.now()}`;
+                    const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}`);
+
+                    let progressMsg = await sock.sendMessage(from, { text: `⏳ *Connecting Aria2c with 16 connections...*` }, { quoted: msg });
+
+                    try {
+                        const onProgress = async (prog) => {
+                            if (progressMsg?.key) {
+                                try {
+                                    const cardText = createProgressCard(cleanTitle, 'High Quality', prog);
+                                    await sock.sendMessage(from, { text: cardText, edit: progressMsg.key });
+                                } catch (e) {}
+                            }
+                        };
+
+                        const dlResult = await downloadWithAria2(streamUrl, jobDir, onProgress);
+                        if (dlResult?.filePath && fs.existsSync(dlResult.filePath)) {
+                            await sock.sendMessage(from, {
+                                document: { url: dlResult.filePath },
+                                mimetype: 'video/mp4',
+                                fileName: `${cleanTitle}.mp4`,
+                                caption: `🎬 *Full-Quality Document Delivery*\n⚡ *Downloaded via Youplix 16-Thread Aria2c*\n💾 *Size:* ${formatBytes(dlResult.fileSize)}`
+                            }, { quoted: msg });
+                        }
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `❌ Aria2c Download Error: ${err.message}` }, { quoted: msg });
+                    } finally {
+                        cleanupJobDir(jobDir);
+                    }
+                    return;
+                }
+
+                if (cmd === 'poster' || cmd === 'tmdb') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `🍿 *Usage:* \`${prefix}poster <Movie ya Web Series ka naam>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: `🔍 *"${query}"* ki details aur HD poster fetch ho rahe hain...` }, { quoted: msg });
+
+                    const movieRes = await searchMovie(query, config.tmdbApiKey);
+                    if (!movieRes.success) {
+                        await sock.sendMessage(from, { text: movieRes.message }, { quoted: msg });
+                        return;
+                    }
+
+                    const cleanMovieCaption = cleanCaption(movieRes.caption, config.customFooter, config.blockedList);
+
+                    if (movieRes.posterUrl) {
+                        await sock.sendMessage(from, {
+                            image: { url: movieRes.posterUrl },
+                            caption: `${cleanMovieCaption}\n\n💡 _Tip: Fast download ke liye likhein: \`/movie ${query}\`_`
+                        }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: cleanMovieCaption }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'ai' || cmd === 'gemini') {
+                    if (!query && !isQuoted) {
+                        await sock.sendMessage(from, { text: `🧠 *Usage:* \`${prefix}ai <Aapka Sawal>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: '⚡ _Gemini AI soch raha hai..._' }, { quoted: msg });
+
+                    const promptText = query || 'Please summarize or explain this message.';
+                    const aiRes = await askGemini(promptText, config.geminiApiKey, quotedText);
+
+                    if (aiRes.success) {
+                        await sock.sendMessage(from, { text: `🤖 *Gemini AI:*\n\n${aiRes.reply}` }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: aiRes.message }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'dl' || cmd === 'download' || cmd === 'yt' || cmd === 'ytmp3' || cmd === 'ig' || cmd === 'tt' || cmd === 'fb' || cmd === 'tiktok') {
+                    let targetUrl = query;
+                    if (!targetUrl && isQuoted && quotedText.startsWith('http')) {
+                        targetUrl = quotedText.trim();
+                    }
+
+                    if (!targetUrl) {
+                        await sock.sendMessage(from, {
+                            text: `📥 *Usage:* \`${prefix}${cmd} <Social Media Link>\`\n*Supported:* YouTube, Instagram, TikTok, Facebook.`
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    await sock.sendMessage(from, { text: '⏳ _Video/Audio download ho rahi hai, please wait..._' }, { quoted: msg });
+
+                    const isAudio = cmd === 'ytmp3';
+                    let dlRes;
+
+                    if (cmd === 'yt' || cmd === 'ytmp3') {
+                        dlRes = await downloadYouTube(targetUrl, isAudio);
+                    } else {
+                        dlRes = await downloadMedia(targetUrl, isAudio);
+                    }
+
+                    if (!dlRes.success) {
+                        await sock.sendMessage(from, { text: dlRes.message || '❌ Media download nahi ho saki.' }, { quoted: msg });
+                        return;
+                    }
+
+                    try {
+                        if (dlRes.isAudio) {
+                            await sock.sendMessage(from, {
+                                audio: { url: dlRes.videoUrl },
+                                mimetype: 'audio/mp4',
+                                ptt: false
+                            }, { quoted: msg });
+                        } else {
+                            await sock.sendMessage(from, {
+                                video: { url: dlRes.videoUrl },
+                                caption: `✅ *${dlRes.platform || 'Media'} Downloaded!*\n📌 *Title:* ${dlRes.title || 'Video'}\n\n${config.customFooter}`
+                            }, { quoted: msg });
+                        }
+                    } catch (mediaErr) {
+                        await sock.sendMessage(from, {
+                            text: `✅ *Download Link Ready:*\n${dlRes.videoUrl}\n\n${config.customFooter}`
+                        }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                if (cmd === 'setfooter') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setfooter <Text>\`` }, { quoted: msg });
+                        return;
+                    }
+                    config.customFooter = query.trim();
+                    saveConfig();
+                    await sock.sendMessage(from, { text: `✅ *Custom Footer Saved:*\n\n${config.customFooter}` }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setgroupname') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setgroupname <Name>\`` }, { quoted: msg });
+                        return;
+                    }
+                    config.groupName = query.trim();
+                    saveConfig();
+                    await sock.sendMessage(from, { text: `✅ *Group Name Set:* \`${config.groupName}\`` }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setserverurl') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setserverurl <URL>\`` }, { quoted: msg });
+                        return;
+                    }
+                    config.serverUrl = query.trim().replace(/\/$/, '');
+                    saveConfig();
+                    await sock.sendMessage(from, { text: `✅ *Stream Server URL Successfully Saved:* \`${config.serverUrl}\`` }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setngrok') {
+                    if (!query) {
+                        await sock.sendMessage(from, { 
+                            text: `⚠️ *Usage:* \`${prefix}setngrok <Authtoken> [StaticDomain]\`` 
+                        }, { quoted: msg });
+                        return;
+                    }
+                    const parts = query.split(/\s+/);
+                    config.ngrokToken = parts[0];
+                    if (parts[1]) config.ngrokDomain = parts[1];
+                    saveConfig();
+                    await sock.sendMessage(from, { 
+                        text: `✅ *Ngrok Setup Saved!*\n\n🔑 *Token:* \`${config.ngrokToken.slice(0, 8)}...\`` 
+                    }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setgemini') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setgemini <API_KEY>\`` }, { quoted: msg });
+                        return;
+                    }
+                    config.geminiApiKey = query;
+                    saveConfig();
+                    await sock.sendMessage(from, { text: '✅ Gemini API Key successfully save hogayi!' }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'settmdb') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}settmdb <API_KEY>\`` }, { quoted: msg });
+                        return;
+                    }
+                    config.tmdbApiKey = query;
+                    saveConfig();
+                    await sock.sendMessage(from, { text: '✅ TMDB API Key successfully save hogayi!' }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'setowner') {
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setowner <Phone Number>\` (e.g. \`${prefix}setowner 03270321760\` / \`923270321760\`)` }, { quoted: msg });
+                        return;
+                    }
+                    config.ownerNumber = query.trim().replace(/[^0-9]/g, '');
+                    saveConfig();
+                    await sock.sendMessage(from, { text: `👑 *Owner Number Successfully Set:* \`${config.ownerNumber}\`` }, { quoted: msg });
+                    return;
+                }
+
+                if (cmd === 'status') {
+                    const currentUrl = await getReadyServerUrl();
+                    const vipList = getAllVipMembers();
+                    const activeVips = vipList.filter(m => !m.isExpired).length;
+
+                    const statusText = `📊 *${config.groupName.toUpperCase()} VIP BOT STATUS:*\n\n` +
+                        `👑 *Brand Name:* ${config.groupName}\n` +
+                        `👑 *Admin:* 03172719162\n` +
+                        `▶️ *Stream Server:* ${currentUrl}\n` +
+                        `🍿 *Movie Archive:* ${moviesLibrary.length} movies in library\n` +
+                        `👑 *VIP Subscribers:* ${activeVips} Active (${vipList.length} Total)\n` +
+                        `🛡️ *Blocked Items:* ${config.blockedList.length} words/links filtered\n` +
+                        `🛡️ *Posters Blocked:* ${config.blockPosters ? 'YES ❌ (Files Only)' : 'NO (Allowed) ✅'}\n` +
+                        `🛡️ *Links Blocked:* ${config.blockLinks !== false ? 'YES ✅' : 'NO ❌'}\n` +
+                        `📡 *Default Source:* ${config.sourceGroup ? `\`${config.sourceGroup}\` ✅` : 'Not Set ❌'}\n` +
+                        `🎯 *Default Target:* ${config.targetGroup ? `\`${config.targetGroup}\` ✅` : 'Not Set ❌'}\n` +
+                        `🔀 *Active Routes:* ${config.routes.length} pair(s) configured\n` +
+                        `🧠 *Gemini AI:* ${config.geminiApiKey ? 'Configured ✅' : 'Free Mode / Not Set'}\n` +
+                        `📥 *Downloader:* Active ✅\n\n` +
+                        `Type \`${prefix}routes\` to view all mapped pairs!\nType \`${prefix}menu\` for all commands!`;
+                    await sock.sendMessage(from, { text: statusText }, { quoted: msg });
+                    return;
+                }
+            }
+
+            if (isCommand) return;
+            if (forwardedMessageIds.has(msg.key.id)) return;
+
+            let rawMsg = msg.message;
+            if (rawMsg?.ephemeralMessage?.message) rawMsg = rawMsg.ephemeralMessage.message;
+            if (rawMsg?.viewOnceMessageV2?.message) rawMsg = rawMsg.viewOnceMessageV2.message;
+            if (rawMsg?.documentWithCaptionMessage?.message) rawMsg = rawMsg.documentWithCaptionMessage.message;
+
+            const hasMedia = !!(rawMsg?.imageMessage || rawMsg?.videoMessage || rawMsg?.documentMessage || rawMsg?.audioMessage || rawMsg?.stickerMessage);
+
+            // 1. Block posters if blockPosters is enabled
+            if (config.blockPosters && rawMsg?.imageMessage && !rawMsg?.documentMessage && !rawMsg?.videoMessage) {
+                console.log('🖼️ [POSTER BLOCKED] Skipped poster image as blockPosters is enabled.');
+                return;
+            }
+
+            // 2. Block competitor links if blockLinks is enabled
+            if (config.blockLinks !== false) {
+                const hasCompetitorLink = /(chat\.whatsapp\.com|t\.me\/|wa\.me\/settings|joinchat|telegram\.me|bit\.ly)/i.test(text);
+                if (hasCompetitorLink) {
+                    console.log(`🛡️ [LINK BLOCKED] Post ignored due to competitor link: "${text.slice(0, 40)}..."`);
+                    return;
+                }
+            }
+
+            if (containsBlockedContent(text, config.blockedList)) {
+                return;
+            }
+
+            if (config.skipPureSpam && !hasMedia && isSpamOnly(text, false, config.blockedList)) {
+                return;
+            }
+
+            const matchedTargets = new Set();
+
+            if (Array.isArray(config.routes)) {
+                for (const route of config.routes) {
+                    if (route.source === from && Array.isArray(route.targets)) {
+                        route.targets.forEach(t => {
+                            if (t && t !== from) matchedTargets.add(t);
+                        });
+                    }
+                }
+            }
+
+            if (config.sourceGroup && config.targetGroup && from === config.sourceGroup) {
+                if (config.targetGroup !== from) matchedTargets.add(config.targetGroup);
+            }
+
+            if (matchedTargets.size > 0) {
+                try {
+                    const groupName = groupCache[from]?.subject || 'Source Group';
+                    console.log(`⚡ [AUTO-FORWARD TRIGGERED] Post in "${groupName}" (${from}) -> ${matchedTargets.size} target(s)`);
+                    
+                    let autoStreamInfo = null;
+                    const mediaObj = rawMsg?.documentMessage || rawMsg?.videoMessage;
+                    const mediaType = rawMsg?.documentMessage ? 'document' : (rawMsg?.videoMessage ? 'video' : null);
+                    if (mediaObj && mediaType) {
+                        const currentServerUrl = await getReadyServerUrl();
+                        autoStreamInfo = registerStream(mediaObj, mediaType, currentServerUrl);
+
+                        const rawFileName = mediaObj.fileName || mediaObj.title || ('Movie_' + Date.now());
+                        moviesLibrary.unshift({
+                            id: msg.key.id,
+                            fileName: rawFileName,
+                            searchKey: rawFileName.toLowerCase().replace(/[^a-z0-9]/g, ' '),
+                            size: autoStreamInfo ? autoStreamInfo.size : 'Unknown',
+                            streamUrl: autoStreamInfo ? autoStreamInfo.streamUrl : '',
+                            rawMsg: msg.message,
+                            sourceGroup: from,
+                            savedAt: Date.now()
+                        });
+                        saveMoviesLibrary();
+                        console.log(`🎬 [MOVIE ARCHIVED]: "${rawFileName}" added to library`);
+                    }
+
+                    for (const targetJid of matchedTargets) {
+                        try {
+                            const sendRes = await forwardWithoutDownload(sock, msg, targetJid, config.customFooter, false, config.blockedList);
+                            if (sendRes?.key?.id) {
+                                forwardedMessageIds.add(sendRes.key.id);
+                                setTimeout(() => forwardedMessageIds.delete(sendRes.key.id), 120000);
+                            }
+                            const tgtName = groupCache[targetJid]?.subject || 'Target';
+                            console.log(`✅ [SUCCESS] Forwarded to "${tgtName}" (${targetJid})`);
+
+                            if (autoStreamInfo) {
+                                const streamCaption = 
+`🍿 *YOUPLIX FAST STREAM* ✨
+
+🎬 *${autoStreamInfo.title}*
+📦 *Size:* ${autoStreamInfo.size}
+
+▶️ *Watch Online:*
+${autoStreamInfo.streamUrl}
+
+📱 _0 MB Storage • Tap to Play_`;
+                                await sock.sendMessage(targetJid, { text: streamCaption });
+                            }
+                        } catch (forwardErr) {
+                            console.error(`❌ Forward error to ${targetJid}:`, forwardErr.message);
+                        }
+                    }
+                } catch (err) {
+                    console.error('❌ Auto-Forwarding error:', err.message);
+                }
+            }
+        }
+    });
+}
+
+startBot();

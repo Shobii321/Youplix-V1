@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# WhatsApp Credentials & Multi-tenant sessions (NEVER commit credentials!)
+sessions/
+session_auth/
+*/sessions/
+
+# Temporary downloads & caches
+downloads/
+temp_downloads/
+stream_cache/
+*.mp4
+*.mkv
+*.aria2
+*.tmp
+youplix-v1.tar.gz
+
+# Logs
+logs/
+*.log
+
+# Sensitive environment variables
+.env
+.env.*
+!.env.example
+
+# Backups
+database/backups/
+*/database/backups/

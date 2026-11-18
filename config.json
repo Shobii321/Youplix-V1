@@ -1,0 +1,59 @@
+{
+  "sourceGroup": "120363430004877187@g.us",
+  "targetGroup": "120363426065602556@g.us",
+  "routes": [
+    {
+      "source": "120363430004877187@g.us",
+      "targets": [
+        "120363426065602556@g.us"
+      ]
+    },
+    {
+      "source": "120363408135624913@g.us",
+      "targets": [
+        "120363406130157376@g.us"
+      ]
+    },
+    {
+      "source": "120363332134235635@g.us",
+      "targets": [
+        "120363430004877187@g.us"
+      ]
+    },
+    {
+      "source": "120363344844155531@g.us",
+      "targets": [
+        "120363426065602556@g.us"
+      ]
+    },
+    {
+      "source": "120363405364968102@g.us",
+      "targets": [
+        "120363398398931632@g.us"
+      ]
+    }
+  ],
+  "prefix": ".",
+  "groupName": "Youplix Cinema",
+  "ownerNumber": "923172719162",
+  "pairingNumber": "923172719162",
+  "sessionId": "",
+  "customFooter": "🎬 *Posted By Youplix*\n📞 03172719162",
+  "blockPosters": false,
+  "blockLinks": true,
+  "blockedList": [
+    "t.me/",
+    "telegram.me",
+    "chat.whatsapp.com",
+    "joinchat",
+    "wa.me/settings",
+    "bit.ly"
+  ],
+  "serverUrl": "https://vocation-pension-spiritual.ngrok-free.dev",
+  "filterAds": true,
+  "skipPureSpam": true,
+  "geminiApiKey": "",
+  "tmdbApiKey": "",
+  "ngrokToken": "3IGc8OUBZePWmpVy8oyvQmp6ncD_4jVh86Nnz5FKVDLskYsJp",
+  "ngrokDomain": "vocation-pension-spiritual.ngrok-free.dev"
+}
