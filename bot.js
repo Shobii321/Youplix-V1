@@ -1688,12 +1688,6 @@ ${config.customFooter}`;
                     if (matchedMovie && matchedMovie.rawMsg) {
                         try {
                             await forwardWithoutDownload(sock, { key: { id: matchedMovie.id }, message: matchedMovie.rawMsg }, from, config.customFooter, false, config.blockedList);
-                            
-                            if (matchedMovie.streamUrl) {
-                                await sock.sendMessage(from, {
-                                    text: `🎬 *${matchedMovie.fileName}*\n📦 *Size:* ${matchedMovie.size}\n\n▶️ *Watch Online (No Download):*\n${matchedMovie.streamUrl}\n\n🍿 _Delivered instantly by Youplix Bot!_`
-                                });
-                            }
                             return;
                         } catch (sendErr) {
                             console.error('Library direct send error:', sendErr.message);
@@ -2690,20 +2684,13 @@ ${streamInfo.streamUrl}
                     const groupName = groupCache[from]?.subject || 'Source Group';
                     console.log(`⚡ [AUTO-FORWARD TRIGGERED] Post in "${groupName}" (${from}) -> ${matchedTargets.size} target(s)`);
                     
-                    let autoStreamInfo = null;
                     const mediaObj = rawMsg?.documentMessage || rawMsg?.videoMessage;
-                    const mediaType = rawMsg?.documentMessage ? 'document' : (rawMsg?.videoMessage ? 'video' : null);
-                    if (mediaObj && mediaType) {
-                        const currentServerUrl = await getReadyServerUrl();
-                        autoStreamInfo = registerStream(mediaObj, mediaType, currentServerUrl);
-
+                    if (mediaObj) {
                         const rawFileName = mediaObj.fileName || mediaObj.title || ('Movie_' + Date.now());
                         moviesLibrary.unshift({
                             id: msg.key.id,
                             fileName: rawFileName,
                             searchKey: rawFileName.toLowerCase().replace(/[^a-z0-9]/g, ' '),
-                            size: autoStreamInfo ? autoStreamInfo.size : 'Unknown',
-                            streamUrl: autoStreamInfo ? autoStreamInfo.streamUrl : '',
                             rawMsg: msg.message,
                             sourceGroup: from,
                             savedAt: Date.now()
@@ -2721,20 +2708,6 @@ ${streamInfo.streamUrl}
                             }
                             const tgtName = groupCache[targetJid]?.subject || 'Target';
                             console.log(`✅ [SUCCESS] Forwarded to "${tgtName}" (${targetJid})`);
-
-                            if (autoStreamInfo) {
-                                const streamCaption = 
-`🍿 *YOUPLIX FAST STREAM* ✨
-
-🎬 *${autoStreamInfo.title}*
-📦 *Size:* ${autoStreamInfo.size}
-
-▶️ *Watch Online:*
-${autoStreamInfo.streamUrl}
-
-📱 _0 MB Storage • Tap to Play_`;
-                                await sock.sendMessage(targetJid, { text: streamCaption });
-                            }
                         } catch (forwardErr) {
                             console.error(`❌ Forward error to ${targetJid}:`, forwardErr.message);
                         }
