@@ -308,6 +308,9 @@ function renderDownloadsPage(prefix = '.') {
 • \`${prefix}cancel\`
   Cancel active download or selection session
 
+• \`${prefix}rename <new_name>\`
+  Rename replied document or video file
+
 • \`${prefix}poster <name>\`
   Fetch movie poster (see Cinema Menu: *1*)
 

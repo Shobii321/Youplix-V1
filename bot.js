@@ -60,6 +60,9 @@ const db = createDatabase(botEnv);
 setVipDatabase(db);
 const logger = createLogger(botEnv);
 const clientManager = botEnv.isMain ? createClientManager(db, logger) : null;
+if (botEnv.isMain && clientManager) {
+    clientManager.syncAllClientsCode();
+}
 
 const CONFIG_FILE = botEnv.configFile;
 let config = {
@@ -814,11 +817,18 @@ async function startBot() {
                             const partStat = fs.statSync(partPath);
                             const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
 
+                            // 100% clean document caption as requested by user
+                            let docCaption = `🎬 *${cleanTitle}* [${stream.quality}]${partLabel}`;
+                            const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                            if (!isFooterOff) {
+                                docCaption += `\n\n${config.customFooter}`;
+                            }
+
                             await sock.sendMessage(from, {
                                 document: { url: partPath },
                                 mimetype: 'video/mp4',
                                 fileName: `${cleanTitle}_${stream.quality}${partLabel}.mp4`,
-                                caption: `🎬 *${cleanTitle}* [${stream.quality}]${partLabel}\n⚡ *Aria2c IDM-Grade Cinema Engine*\n💾 *File Size:* ${formatBytes(partStat.size)}\n🍿 *Enjoy with Youplix Cinema!*`
+                                caption: docCaption
                             });
                         }
 
@@ -1744,7 +1754,8 @@ ${streamInfo.streamUrl}
 
                     let replyText = `📋 *ALL PARTICIPATING GROUPS (${groupList.length}):*\n\n`;
                     groupList.forEach((g, idx) => {
-                        replyText += `${idx + 1}. 👥 *${g.subject || 'No Name'}*\n   ↳ JID: \`${g.id}\`\n\n`;
+                        const memberCount = Array.isArray(g.participants) ? g.participants.length : (g.size || 0);
+                        replyText += `${idx + 1}. 👥 *${g.subject || 'No Name'}*\n   ↳ 👤 *Members:* \`${memberCount}\`\n   ↳ 🆔 JID: \`${g.id}\`\n\n`;
                     });
                     replyText += `_Tip: Direct naam use karein: \`${prefix}addroute "Source Name" "Target Name"\`_`;
 
@@ -1770,7 +1781,8 @@ ${streamInfo.streamUrl}
 
                     let replyText = `🔍 *SEARCH RESULTS FOR "${query}" (${matched.length}):*\n\n`;
                     matched.forEach((g, idx) => {
-                        replyText += `${idx + 1}. 👥 *${g.subject}*\n   ↳ JID: \`${g.id}\`\n\n`;
+                        const memberCount = Array.isArray(g.participants) ? g.participants.length : (g.size || 0);
+                        replyText += `${idx + 1}. 👥 *${g.subject}*\n   ↳ 👤 *Members:* \`${memberCount}\`\n   ↳ 🆔 JID: \`${g.id}\`\n\n`;
                     });
                     replyText += `_Isko link karne ke liye: \`${prefix}addroute "${matched[0].subject}" "Target Group"\`_`;
 
@@ -2290,14 +2302,95 @@ ${streamInfo.streamUrl}
                     return;
                 }
 
-                if (cmd === 'setfooter') {
+                if (cmd === 'setfooter' || cmd === 'footer') {
                     if (!query) {
-                        await sock.sendMessage(from, { text: `⚠️ *Usage:* \`${prefix}setfooter <Text>\`` }, { quoted: msg });
+                        const current = config.customFooter || '_Disabled (No Footer)_';
+                        await sock.sendMessage(from, { 
+                            text: `📝 *Footer Configuration:*\n\n• Apna naya footer likhein: \`${prefix}setfooter <text>\`\n• Footer bilkul band karne ke liye likhein: \`${prefix}setfooter off\` ya \`${prefix}setfooter none\`\n\n*Current Footer:*\n${current}` 
+                        }, { quoted: msg });
                         return;
                     }
-                    config.customFooter = query.trim();
-                    saveConfig();
-                    await sock.sendMessage(from, { text: `✅ *Custom Footer Saved:*\n\n${config.customFooter}` }, { quoted: msg });
+
+                    const clean = query.trim();
+                    if (['off', 'none', 'clean', 'false', '0'].includes(clean.toLowerCase())) {
+                        config.customFooter = '';
+                        saveConfig();
+                        await sock.sendMessage(from, { text: `✅ *Footer Disabled!* Ab auto & manual forward posts aur documents par koi footer nahi aayega (100% clean).` }, { quoted: msg });
+                    } else {
+                        config.customFooter = clean;
+                        saveConfig();
+                        await sock.sendMessage(from, { text: `✅ *Custom Footer Saved!*\n\n${config.customFooter}` }, { quoted: msg });
+                    }
+                    return;
+                }
+
+                // ==================== DOCUMENT & MEDIA RENAME COMMAND ====================
+                if (cmd === 'rename' || cmd === 'renamedoc' || cmd === 'renamemedia') {
+                    if (!isQuoted) {
+                        await sock.sendMessage(from, {
+                            text: `⚠️ *Reply Required!*\n\nJis document ya video ka naam badalna hai, usko *Reply (Quote)* karein aur likhein:\n\`${prefix}rename <Naya_Naam.ext>\`\n\n*Misaal:* \`${prefix}rename Chal_Mera_Putt_2019_Clean.mp4\``
+                        }, { quoted: msg });
+                        return;
+                    }
+
+                    if (!query) {
+                        await sock.sendMessage(from, { text: `📌 *Usage:* Reply to media with: \`${prefix}rename <NewFileName.mp4>\`` }, { quoted: msg });
+                        return;
+                    }
+
+                    const quotedMsgObj = contextInfo.quotedMessage;
+                    const docMsg = quotedMsgObj?.documentMessage || quotedMsgObj?.documentWithCaptionMessage?.message?.documentMessage;
+                    const vidMsg = quotedMsgObj?.videoMessage;
+                    const audioMsg = quotedMsgObj?.audioMessage;
+                    const imgMsg = quotedMsgObj?.imageMessage;
+
+                    const targetMedia = docMsg || vidMsg || audioMsg || imgMsg;
+                    if (!targetMedia) {
+                        await sock.sendMessage(from, { text: `❌ Sirf documents, videos ya audio files ko rename kiya ja sakta hai.` }, { quoted: msg });
+                        return;
+                    }
+
+                    let newName = query.trim();
+                    const origFileName = targetMedia.fileName || '';
+                    const origExtMatch = origFileName.match(/\.([a-zA-Z0-9]+)$/) || (vidMsg ? ['.mp4', 'mp4'] : (audioMsg ? ['.mp3', 'mp3'] : ['.mp4', 'mp4']));
+                    if (!newName.includes('.')) {
+                        newName += `.${origExtMatch[1] || 'mp4'}`;
+                    }
+
+                    await sock.sendMessage(from, { text: `⏳ *Downloading & renaming file to:*\n📁 \`${newName}\`\n_Thora intezar karein..._` }, { quoted: msg });
+
+                    const tempJobDir = path.join(botEnv.tempDir, `rename_${Date.now()}`);
+                    fs.mkdirSync(tempJobDir, { recursive: true });
+                    const targetFilePath = path.join(tempJobDir, newName);
+
+                    try {
+                        const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                        const buffer = await downloadMediaMessage(
+                            { key: { id: contextInfo.stanzaId, remoteJid: from }, message: quotedMsgObj },
+                            'buffer',
+                            {},
+                            { logger: pino({ level: 'silent' }) }
+                        );
+
+                        if (!buffer || buffer.length === 0) {
+                            throw new Error('Downloaded file buffer was empty.');
+                        }
+
+                        fs.writeFileSync(targetFilePath, buffer);
+                        const fileMime = targetMedia.mimetype || (newName.endsWith('.mp3') ? 'audio/mpeg' : 'video/mp4');
+
+                        await sock.sendMessage(from, {
+                            document: { url: targetFilePath },
+                            mimetype: fileMime,
+                            fileName: newName,
+                            caption: `📁 *Renamed Document:* \`${newName}\`\n💾 *Size:* ${formatBytes(buffer.length)}`
+                        }, { quoted: msg });
+
+                    } catch (renErr) {
+                        await sock.sendMessage(from, { text: `❌ Rename error: ${renErr.message}` }, { quoted: msg });
+                    } finally {
+                        cleanupJobDir(tempJobDir);
+                    }
                     return;
                 }
 
