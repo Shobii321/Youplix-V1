@@ -17,7 +17,7 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 
 const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
-const { downloadWithAria2, extractWithYtDlp, cleanupJobDir, splitLargeFile } = require('./lib/cinema_downloader');
+const { downloadWithAria2, downloadAdultVideo, extractWithYtDlp, cleanupJobDir, splitLargeFile } = require('./lib/cinema_downloader');
 const { 
     saveUserSession, 
     getUserSession, 
@@ -783,14 +783,6 @@ async function startBot() {
                     }
 
                     try {
-                        let streamUrl = targetItem.url;
-                        if (!streamUrl.startsWith('magnet:') && !/\.(mp4|mkv|avi)$/i.test(streamUrl)) {
-                            const extractRes = await extractWithYtDlp(streamUrl);
-                            if (extractRes.success && extractRes.url) {
-                                streamUrl = extractRes.url;
-                            }
-                        }
-
                         const onProgress = async (prog) => {
                             if (progressMsgKey) {
                                 try {
@@ -800,8 +792,8 @@ async function startBot() {
                             }
                         };
 
-                        const result = await downloadWithAria2(streamUrl, jobDir, onProgress);
-                        if (result?.filePath && fs.existsSync(result.filePath)) {
+                        const result = await downloadAdultVideo(targetItem.url, jobDir, onProgress);
+                        if (result?.filePath && fs.existsSync(result.filePath) && fs.statSync(result.filePath).size >= 500 * 1024) {
                             if (progressMsgKey) {
                                 try {
                                     await sock.sendMessage(from, {
@@ -839,7 +831,16 @@ async function startBot() {
                                 } catch (e) {}
                             }
                         } else {
-                            await sock.sendMessage(from, { text: `❌ Video download fail ho gaya. Kripya doosra video ya link try karein.` });
+                            if (progressMsgKey) {
+                                try {
+                                    await sock.sendMessage(from, {
+                                        text: `❌ Video download fail ho gaya ya stream unavailable hai.\n💡 _Kripya doosra video number ya direct link try karein._`,
+                                        edit: progressMsgKey
+                                    });
+                                } catch (e) {}
+                            } else {
+                                await sock.sendMessage(from, { text: `❌ Video download fail ho gaya ya stream unavailable hai.` });
+                            }
                         }
                     } catch (err) {
                         console.error('[ADULT DL ERROR]:', err.message);
@@ -2235,16 +2236,12 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    // If URL passed: direct extraction via yt-dlp
+                    // If URL passed: direct high-speed download via yt-dlp + aria2c
                     if (query.startsWith('http://') || query.startsWith('https://')) {
-                        await sock.sendMessage(from, { text: `🔞 *Extracting direct 1080p/720p adult video stream via yt-dlp...*` }, { quoted: msg });
-                        const directRes = await extractWithYtDlp(query);
-                        const targetStreamUrl = directRes.success ? directRes.url : query;
-
                         const cleanTitle = `Adult_Video_${Date.now()}`;
                         const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}`);
 
-                        let progressMsg = await sock.sendMessage(from, { text: `⚡ *Starting 16-Thread Aria2c Fast Download...*` }, { quoted: msg });
+                        let progressMsg = await sock.sendMessage(from, { text: `⚡ *Starting 16-Thread Fast Video Download...*` }, { quoted: msg });
 
                         try {
                             const onProgress = async (prog) => {
@@ -2256,9 +2253,9 @@ ${streamInfo.streamUrl}
                                 }
                             };
 
-                            const dlResult = await downloadWithAria2(targetStreamUrl, jobDir, onProgress);
-                            if (dlResult?.filePath && fs.existsSync(dlResult.filePath)) {
-                                let docCaption = `🔞 *Adult Video Download Complete!*\n⚡ *Downloaded via 16-Thread Aria2c*\n💾 *Size:* ${formatBytes(dlResult.fileSize)}`;
+                            const dlResult = await downloadAdultVideo(query, jobDir, onProgress);
+                            if (dlResult?.filePath && fs.existsSync(dlResult.filePath) && fs.statSync(dlResult.filePath).size >= 500 * 1024) {
+                                let docCaption = `🔞 *Adult Video Download Complete!*\n⚡ *Downloaded via 16-Thread Fast Engine*\n💾 *Size:* ${formatBytes(dlResult.fileSize)}`;
                                 const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
                                 if (!isFooterOff) {
                                     docCaption += `\n\n${config.customFooter}`;
@@ -2270,6 +2267,17 @@ ${streamInfo.streamUrl}
                                     fileName: `${cleanTitle}.mp4`,
                                     caption: docCaption
                                 }, { quoted: msg });
+
+                                if (progressMsg?.key) {
+                                    try {
+                                        await sock.sendMessage(from, {
+                                            text: `✅ *${cleanTitle}* delivered! 🍿`,
+                                            edit: progressMsg.key
+                                        });
+                                    } catch (e) {}
+                                }
+                            } else {
+                                await sock.sendMessage(from, { text: `❌ Video download fail ho gaya ya stream unavailable hai.` }, { quoted: msg });
                             }
                         } catch (err) {
                             await sock.sendMessage(from, { text: `❌ Download error: ${err.message}` }, { quoted: msg });
