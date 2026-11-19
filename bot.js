@@ -1848,7 +1848,11 @@ ${config.customFooter}`;
                             await sock.sendMessage(from, { text: `❌ WhatsApp file delivery error: ${sendDocErr.message}` }, { quoted: msg });
                         } finally {
                             try {
-                                if (fs.existsSync(dlResult.filePath)) fs.unlinkSync(dlResult.filePath);
+                                if (dlResult.jobDir && fs.existsSync(dlResult.jobDir)) {
+                                    fs.rmSync(dlResult.jobDir, { recursive: true, force: true });
+                                } else if (dlResult.filePath && fs.existsSync(dlResult.filePath)) {
+                                    fs.unlinkSync(dlResult.filePath);
+                                }
                             } catch (e) {}
                         }
                     }
