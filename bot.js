@@ -23,6 +23,8 @@ const {
     getUserSession, 
     clearUserSession, 
     createMovieQualityCard, 
+    createSeasonSelectionCard,
+    createEpisodeSelectionCard,
     createProgressCard, 
     createAdultSelectionCard,
     checkUserSelection 
@@ -744,6 +746,183 @@ async function startBot() {
 
             const sender = msg.key.participant || msg.key.remoteJid;
             const senderPhone = sender.split('@')[0].replace(/[^0-9]/g, '');
+
+            // ==================== INTERACTIVE WHATSAPP QUALITY & SERIES FLOW ====================
+            const activeSeriesSession = getUserSession(sender);
+            if (activeSeriesSession && activeSeriesSession.type === 'series_flow') {
+                const trimmedText = (text || '').trim();
+                const lowerText = trimmedText.toLowerCase();
+
+                // STEP 1: Season Selection
+                if (activeSeriesSession.step === 'season_select') {
+                    // Check if Full Series ZIP was requested (0 or zip)
+                    if (trimmedText === '0' || lowerText === 'zip' || lowerText === 'all') {
+                        clearUserSession(sender);
+                        const waitMsg = await sock.sendMessage(from, { text: `📦 *Searching Full Series Archive (.zip) for "${activeSeriesSession.metadata.title}"...*` }, { quoted: msg });
+                        const streamRes = await fetchTorrentioStreams(activeSeriesSession.metadata.imdbId, 'series', 1, 1);
+                        if (!streamRes.success || streamRes.streams.length === 0) {
+                            await sock.sendMessage(from, { text: `❌ Full series archive nahi mila. Kripya season number select karein.` }, { quoted: msg });
+                            return;
+                        }
+
+                        const qualityCard = createMovieQualityCard({
+                            title: `${activeSeriesSession.metadata.title} (Full Series Archive)`,
+                            year: activeSeriesSession.metadata.year,
+                            rating: activeSeriesSession.metadata.rating
+                        }, streamRes.streams);
+
+                        let qKey = waitMsg?.key;
+                        try {
+                            await sock.sendMessage(from, { text: qualityCard, edit: qKey });
+                        } catch (e) {
+                            const sent = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                            qKey = sent?.key;
+                        }
+
+                        saveUserSession(sender, {
+                            type: 'movie',
+                            metadata: activeSeriesSession.metadata,
+                            streams: streamRes.streams,
+                            title: `${activeSeriesSession.metadata.title}_Full_Series`,
+                            menuMsgKey: qKey
+                        });
+                        return;
+                    }
+
+                    const chosenSeason = parseInt(trimmedText, 10);
+                    if (!isNaN(chosenSeason) && activeSeriesSession.seasonsMap && activeSeriesSession.seasonsMap[chosenSeason]) {
+                        const episodes = activeSeriesSession.seasonsMap[chosenSeason];
+                        const epCard = createEpisodeSelectionCard(activeSeriesSession.metadata, chosenSeason, episodes, 1, 8);
+                        
+                        let menuKey = activeSeriesSession.menuMsgKey;
+                        try {
+                            await sock.sendMessage(from, { text: epCard, edit: menuKey });
+                        } catch (e) {
+                            const sent = await sock.sendMessage(from, { text: epCard }, { quoted: msg });
+                            menuKey = sent?.key;
+                        }
+
+                        saveUserSession(sender, {
+                            type: 'series_flow',
+                            step: 'episode_select',
+                            metadata: activeSeriesSession.metadata,
+                            season: chosenSeason,
+                            episodes,
+                            page: 1,
+                            menuMsgKey: menuKey
+                        });
+                        return;
+                    }
+                }
+
+                // STEP 2: Episode Selection (with N/P pagination and ZIP download)
+                if (activeSeriesSession.step === 'episode_select') {
+                    const totalPages = Math.ceil(activeSeriesSession.episodes.length / 8) || 1;
+                    let currentPage = activeSeriesSession.page || 1;
+
+                    // Next Page
+                    if (lowerText === 'n' || lowerText === 'next' || lowerText === '>') {
+                        if (currentPage < totalPages) {
+                            currentPage++;
+                            const nextCard = createEpisodeSelectionCard(activeSeriesSession.metadata, activeSeriesSession.season, activeSeriesSession.episodes, currentPage, 8);
+                            try {
+                                await sock.sendMessage(from, { text: nextCard, edit: activeSeriesSession.menuMsgKey });
+                            } catch (e) {
+                                await sock.sendMessage(from, { text: nextCard }, { quoted: msg });
+                            }
+                            activeSeriesSession.page = currentPage;
+                            saveUserSession(sender, activeSeriesSession);
+                            return;
+                        }
+                    }
+
+                    // Previous Page
+                    if (lowerText === 'p' || lowerText === 'prev' || lowerText === 'previous' || lowerText === '<') {
+                        if (currentPage > 1) {
+                            currentPage--;
+                            const prevCard = createEpisodeSelectionCard(activeSeriesSession.metadata, activeSeriesSession.season, activeSeriesSession.episodes, currentPage, 8);
+                            try {
+                                await sock.sendMessage(from, { text: prevCard, edit: activeSeriesSession.menuMsgKey });
+                            } catch (e) {
+                                await sock.sendMessage(from, { text: prevCard }, { quoted: msg });
+                            }
+                            activeSeriesSession.page = currentPage;
+                            saveUserSession(sender, activeSeriesSession);
+                            return;
+                        }
+                    }
+
+                    // Download Full Season Zip (0 or ZIP)
+                    if (trimmedText === '0' || lowerText === 'zip' || lowerText === 'all') {
+                        clearUserSession(sender);
+                        const waitMsg = await sock.sendMessage(from, { text: `📦 *Searching Full Season ${activeSeriesSession.season} Archive (.zip) for "${activeSeriesSession.metadata.title}"...*` }, { quoted: msg });
+                        const streamRes = await fetchTorrentioStreams(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, 1);
+                        if (!streamRes.success || streamRes.streams.length === 0) {
+                            await sock.sendMessage(from, { text: `❌ Season ${activeSeriesSession.season} archive nahi mila. Kripya individual episode select karein.` }, { quoted: msg });
+                            return;
+                        }
+
+                        const qualityCard = createMovieQualityCard({
+                            title: `${activeSeriesSession.metadata.title} Season ${activeSeriesSession.season} (Full Archive)`,
+                            year: activeSeriesSession.metadata.year,
+                            rating: activeSeriesSession.metadata.rating
+                        }, streamRes.streams);
+
+                        let qKey = waitMsg?.key;
+                        try {
+                            await sock.sendMessage(from, { text: qualityCard, edit: qKey });
+                        } catch (e) {
+                            const sent = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                            qKey = sent?.key;
+                        }
+
+                        saveUserSession(sender, {
+                            type: 'movie',
+                            metadata: activeSeriesSession.metadata,
+                            streams: streamRes.streams,
+                            title: `${activeSeriesSession.metadata.title}_Season_${activeSeriesSession.season}`,
+                            menuMsgKey: qKey
+                        });
+                        return;
+                    }
+
+                    // User selected specific episode number
+                    const chosenEpNum = parseInt(trimmedText, 10);
+                    if (!isNaN(chosenEpNum) && chosenEpNum > 0) {
+                        clearUserSession(sender);
+                        const waitMsg = await sock.sendMessage(from, { text: `🔍 *Finding 10 High-Speed Servers for Season ${activeSeriesSession.season} Episode ${chosenEpNum}...*` }, { quoted: msg });
+                        const streamRes = await fetchTorrentioStreams(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, chosenEpNum);
+
+                        if (!streamRes.success || streamRes.streams.length === 0) {
+                            await sock.sendMessage(from, { text: `❌ Season ${activeSeriesSession.season} Episode ${chosenEpNum} ke streams nahi mile. Kripya doosra episode select karein.` }, { quoted: msg });
+                            return;
+                        }
+
+                        const qualityCard = createMovieQualityCard({
+                            title: `${activeSeriesSession.metadata.title} S0${activeSeriesSession.season}E0${chosenEpNum}`,
+                            year: activeSeriesSession.metadata.year,
+                            rating: activeSeriesSession.metadata.rating
+                        }, streamRes.streams);
+
+                        let qKey = waitMsg?.key;
+                        try {
+                            await sock.sendMessage(from, { text: qualityCard, edit: qKey });
+                        } catch (e) {
+                            const sent = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
+                            qKey = sent?.key;
+                        }
+
+                        saveUserSession(sender, {
+                            type: 'movie',
+                            metadata: activeSeriesSession.metadata,
+                            streams: streamRes.streams,
+                            title: `${activeSeriesSession.metadata.title}_S${activeSeriesSession.season}E${chosenEpNum}`,
+                            menuMsgKey: qKey
+                        });
+                        return;
+                    }
+                }
+            }
 
             // ==================== INTERACTIVE WHATSAPP QUALITY SELECTION ====================
             const selection = checkUserSelection(sender, text);
@@ -2154,6 +2333,7 @@ ${streamInfo.streamUrl}
                     let season = 1;
                     let episode = 1;
                     let cleanQuery = query.trim();
+                    let hasExplicitSeasonOrEp = false;
 
                     if (isSeries || isAnime) {
                         const seMatch = cleanQuery.match(/\bs([0-9]{1,2})\s*e([0-9]{1,3})\b/i);
@@ -2162,18 +2342,22 @@ ${streamInfo.streamUrl}
                         const sOnlyMatch = cleanQuery.match(/\b(?:s|season)\s*([0-9]{1,2})\b/i);
 
                         if (seMatch) {
+                            hasExplicitSeasonOrEp = true;
                             season = parseInt(seMatch[1], 10);
                             episode = parseInt(seMatch[2], 10);
                             cleanQuery = cleanQuery.replace(seMatch[0], '').trim();
                         } else if (wordsMatch) {
+                            hasExplicitSeasonOrEp = true;
                             season = parseInt(wordsMatch[1], 10);
                             episode = wordsMatch[2] ? parseInt(wordsMatch[2], 10) : 1;
                             cleanQuery = cleanQuery.replace(wordsMatch[0], '').trim();
                         } else if (numMatch) {
+                            hasExplicitSeasonOrEp = true;
                             season = parseInt(numMatch[1], 10);
                             episode = parseInt(numMatch[2], 10);
                             cleanQuery = cleanQuery.replace(numMatch[0], '').trim();
                         } else if (sOnlyMatch) {
+                            hasExplicitSeasonOrEp = true;
                             season = parseInt(sOnlyMatch[1], 10);
                             episode = 1;
                             cleanQuery = cleanQuery.replace(sOnlyMatch[0], '').trim();
@@ -2181,7 +2365,7 @@ ${streamInfo.streamUrl}
                     }
 
                     const searchCategory = isAnime ? 'GokuHD Anime Hub' : (isBollywood ? 'RogMovies Bollywood' : (isSeries ? 'Series Hub' : 'Cinema Engine'));
-                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"${(isSeries || isAnime) ? ` (S${season} E${episode})` : ''}...*\nPlease wait...` }, { quoted: msg });
+                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"${hasExplicitSeasonOrEp ? ` (S${season} E${episode})` : ''}...*\nPlease wait...` }, { quoted: msg });
 
                     const metaRes = await searchCinemeta(cleanQuery, preferredType);
                     if (!metaRes.success || !metaRes.imdbId) {
@@ -2191,6 +2375,39 @@ ${streamInfo.streamUrl}
                             await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"` }, { quoted: msg });
                         }
                         return;
+                    }
+
+                    // If user searched a Series without explicit season/episode, show Seasons Selection Card!
+                    if (!hasExplicitSeasonOrEp && (isSeries || isAnime) && Array.isArray(metaRes.videos) && metaRes.videos.length > 0) {
+                        const seasonsMap = {};
+                        for (const v of metaRes.videos) {
+                            if (!v.season || v.season < 1) continue;
+                            if (!seasonsMap[v.season]) seasonsMap[v.season] = [];
+                            seasonsMap[v.season].push({
+                                episode: v.episode || v.number,
+                                title: v.name || ('Episode ' + (v.episode || v.number))
+                            });
+                        }
+
+                        if (Object.keys(seasonsMap).length > 0) {
+                            const seasonCard = createSeasonSelectionCard(metaRes, seasonsMap);
+                            let seasonMenuKey = statusMsg.key;
+                            try {
+                                await sock.sendMessage(from, { text: seasonCard, edit: statusMsg.key });
+                            } catch (e) {
+                                const s = await sock.sendMessage(from, { text: seasonCard }, { quoted: msg });
+                                seasonMenuKey = s?.key;
+                            }
+
+                            saveUserSession(sender, {
+                                type: 'series_flow',
+                                step: 'season_select',
+                                metadata: metaRes,
+                                seasonsMap,
+                                menuMsgKey: seasonMenuKey
+                            });
+                            return;
+                        }
                     }
 
                     const type = (isSeries || isAnime) ? (metaRes.type || 'series') : (metaRes.type || 'movie');
