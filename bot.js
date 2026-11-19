@@ -169,18 +169,9 @@ async function restoreSessionFromId() {
     return false;
 }
 
-// Movie Archive / Auto-Downloader Database (Scoped to isolated instance database)
-let moviesLibrary = db.getMovies();
-
-function saveMoviesLibrary() {
-    try {
-        if (moviesLibrary.length > 500) {
-            moviesLibrary = moviesLibrary.slice(-500);
-        }
-        db.data.moviesLibrary = moviesLibrary;
-        db._saveToDisk();
-    } catch (e) {}
-}
+// Zero-Cache Forwarding Engine (No disk bloating, no memory leaks)
+let moviesLibrary = [];
+function saveMoviesLibrary() {}
 
 // Built-in Web Server for Video Streaming, Web Pairing & Cloud Deployments
 const PORT = process.env.PORT || (botEnv.isMain ? 3000 : 3100 + Math.floor(Math.random() * 800));
@@ -2730,21 +2721,6 @@ ${streamInfo.streamUrl}
                 try {
                     const groupName = groupCache[from]?.subject || 'Source Group';
                     console.log(`⚡ [AUTO-FORWARD TRIGGERED] Post in "${groupName}" (${from}) -> ${matchedTargets.size} target(s)`);
-                    
-                    const mediaObj = rawMsg?.documentMessage || rawMsg?.videoMessage;
-                    if (mediaObj) {
-                        const rawFileName = mediaObj.fileName || mediaObj.title || ('Movie_' + Date.now());
-                        moviesLibrary.unshift({
-                            id: msg.key.id,
-                            fileName: rawFileName,
-                            searchKey: rawFileName.toLowerCase().replace(/[^a-z0-9]/g, ' '),
-                            rawMsg: msg.message,
-                            sourceGroup: from,
-                            savedAt: Date.now()
-                        });
-                        saveMoviesLibrary();
-                        console.log(`🎬 [MOVIE ARCHIVED]: "${rawFileName}" added to library`);
-                    }
 
                     for (const targetJid of matchedTargets) {
                         try {
