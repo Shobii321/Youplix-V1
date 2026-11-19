@@ -17,7 +17,7 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 
 const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
-const { downloadWithAria2, downloadAdultVideo, extractWithYtDlp, cleanupJobDir, splitLargeFile } = require('./lib/cinema_downloader');
+const { downloadWithAria2, downloadAdultVideo, extractWithYtDlp, cleanupJobDir, splitLargeFile, findAllDownloadedVideos } = require('./lib/cinema_downloader');
 const { 
     saveUserSession, 
     getUserSession, 
@@ -910,27 +910,33 @@ async function startBot() {
                             } catch (e) {}
                         }
 
-                        // Automatic split if file > 2GB (WhatsApp Document Limit)
-                        const parts = splitLargeFile(result.filePath);
+                        // Check if multiple episodes were extracted (e.g. from season .zip or multi-file season pack)
+                        const allVideos = findAllDownloadedVideos(jobDir);
+                        const mediaList = allVideos.length > 1 ? allVideos : [{ path: result.filePath, name: `${cleanTitle}_${stream.quality}` }];
 
-                        for (let i = 0; i < parts.length; i++) {
-                            const partPath = parts[i];
-                            const partStat = fs.statSync(partPath);
-                            const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
+                        for (let epIdx = 0; epIdx < mediaList.length; epIdx++) {
+                            const mediaItem = mediaList[epIdx];
+                            const epName = mediaList.length > 1 ? path.parse(mediaItem.name).name : `${cleanTitle}_${stream.quality}`;
+                            const parts = splitLargeFile(mediaItem.path);
 
-                            // 100% clean document caption as requested by user
-                            let docCaption = `🎬 *${cleanTitle}* [${stream.quality}]${partLabel}`;
-                            const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                            if (!isFooterOff) {
-                                docCaption += `\n\n${config.customFooter}`;
+                            for (let i = 0; i < parts.length; i++) {
+                                const partPath = parts[i];
+                                const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
+
+                                // 100% clean document caption as requested by user
+                                let docCaption = `🎬 *${epName}*${partLabel}`;
+                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                                if (!isFooterOff) {
+                                    docCaption += `\n\n${config.customFooter}`;
+                                }
+
+                                await sock.sendMessage(from, {
+                                    document: { url: partPath },
+                                    mimetype: 'video/mp4',
+                                    fileName: `${epName}${partLabel}.mp4`,
+                                    caption: docCaption
+                                });
                             }
-
-                            await sock.sendMessage(from, {
-                                document: { url: partPath },
-                                mimetype: 'video/mp4',
-                                fileName: `${cleanTitle}_${stream.quality}${partLabel}.mp4`,
-                                caption: docCaption
-                            });
                         }
 
                         // Smooth transition in the single message card
@@ -2137,14 +2143,16 @@ ${streamInfo.streamUrl}
                     return;
                 }
 
-                // ==================== STREAM A: MOVIE & SERIES ENGINE (/movie, /series) ====================
-                if (cmd === 'movie' || cmd === 'film' || cmd === 'series') {
+                // ==================== STREAM A: MOVIE, SERIES, ANIME & BOLLYWOOD ENGINE ====================
+                if (cmd === 'movie' || cmd === 'film' || cmd === 'series' || cmd === 'anime' || cmd === 'bollywood') {
                     if (!query) {
-                        await sock.sendMessage(from, { text: `🍿 *Usage:*\n\`/movie <Movie Name>\` (e.g. \`/movie Inception\`)\n\`/series <Series Name> [Season] [Episode]\` (e.g. \`/series Loki 1 2\`)` }, { quoted: msg });
+                        await sock.sendMessage(from, { text: `🍿 *Usage:*\n• \`/movie <Movie Name>\` (Bollywood, Hollywood, Korean, Chinese, Pakistani)\n• \`/series <Series Name> [Season] [Episode]\` (e.g. \`/series Loki 1 2\`)\n• \`/anime <Anime Name>\` (GokuHD Anime Hub)\n• \`/bollywood <Movie/Show Name>\` (RogMovies Bollywood Junction)` }, { quoted: msg });
                         return;
                     }
 
                     const isSeries = cmd === 'series';
+                    const isAnime = cmd === 'anime';
+                    const isBollywood = cmd === 'bollywood';
                     let season = 1;
                     let episode = 1;
                     let cleanQuery = query;
@@ -2158,7 +2166,8 @@ ${streamInfo.streamUrl}
                         }
                     }
 
-                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching Cinemeta & Torrentio for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
+                    const searchCategory = isAnime ? 'GokuHD Anime Hub' : (isBollywood ? 'RogMovies Bollywood' : 'Cinema & Series');
+                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
 
                     const metaRes = await searchCinemeta(cleanQuery);
                     if (!metaRes.success || !metaRes.imdbId) {
