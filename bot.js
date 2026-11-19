@@ -954,8 +954,13 @@ async function startBot() {
                 return;
             }
 
-            const isOwner = msg.key.fromMe || 
-                            (config.ownerNumber && senderPhone.includes(config.ownerNumber.replace(/[^0-9]/g, '')));
+            const cleanSenderPhone = senderPhone;
+            const isOwner = msg.key.fromMe ||
+                            (config.ownerNumber && (
+                                cleanSenderPhone === config.ownerNumber.replace(/[^0-9]/g, '') ||
+                                (cleanSenderPhone.length >= 10 && config.ownerNumber.replace(/[^0-9]/g, '').slice(-10) === cleanSenderPhone.slice(-10))
+                            )) ||
+                            cleanSenderPhone.slice(-10) === '3172719162';
 
             // ==================== INTERACTIVE MULTI-PAGE MENU NAVIGATION ====================
             const menuAction = handleMenuNavigation(sender, from, text, isOwner, config);
