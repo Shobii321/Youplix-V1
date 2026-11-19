@@ -680,7 +680,7 @@ async function startBot() {
             }, 30 * 60 * 1000);
 
             try {
-                if (myJid && !welcomeMessageSentOnce) {
+                if (!welcomeMessageSentOnce) {
                     welcomeMessageSentOnce = true;
                     const welcomeText = 
 `👑 *YOUPLIX WHATSAPP BOT CONNECTED!* 👑
@@ -690,18 +690,23 @@ async function startBot() {
 ⚡ *Status:* 24/7 Live & Active
 
 📋 *Quick Commands:*
-• \`.menu\` ➔ View all bot features
-• \`.session\` ➔ Export your Session ID for other RDPs / servers
-• \`.dlmovie <name/link>\` ➔ Direct Vegamovies / SSRMovies search & download
-• \`.getmovie <name>\` ➔ Instant Movie Delivery in Chat
-• \`.stream\` ➔ Reply to any video to get instant VLC / MX Player stream link
-• \`.addvip <num> <days>\` ➔ Add VIP subscriber with auto 2-day expiry reminders
-• \`.vips\` ➔ View all VIP subscribers and remaining days
-• \`.addroute "Source" "Target"\` ➔ Link groups by name
+* \`.menu\` ➔ View all bot features
+* \`.session\` ➔ Export your Session ID for other RDPs / servers
+* \`.dlmovie <name/link>\` ➔ Direct Vegamovies / SSRMovies search & download
+* \`.getmovie <name>\` ➔ Instant Movie Delivery in Chat
+* \`.stream\` ➔ Reply to any video to get instant VLC / MX Player stream link
+* \`.addvip <num> <days>\` ➔ Add VIP subscriber with auto 2-day expiry reminders
+* \`.vips\` ➔ View all VIP subscribers and remaining days
+* \`.addroute "Source" "Target"\` ➔ Link groups by name
 
 🍿 *Daily 20 movies & 3/4 seasons delivery active with Youplix!*`;
 
-                    await sock.sendMessage(myJid, { text: welcomeText });
+                    if (ownerJid) {
+                        try { await sock.sendMessage(ownerJid, { text: welcomeText }); } catch (e) {}
+                    }
+                    if (myJid && myJid !== ownerJid) {
+                        try { await sock.sendMessage(myJid, { text: welcomeText }); } catch (e) {}
+                    }
                 }
             } catch (wErr) {}
         }
