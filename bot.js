@@ -1108,19 +1108,15 @@ async function startBot() {
                                 await sock.sendMessage(from, {
                                     document: { url: partPath },
                                     mimetype: 'video/mp4',
-                                    fileName: `${epName}${partLabel}.mp4`,
-                                    caption: docCaption
+                                    fileName: `${epName}${partLabel}.mp4`
                                 });
                             }
                         }
 
-                        // Smooth transition in the single message card
+                        // Auto-delete progress card after delivery so chat stays completely clean
                         if (progressMsgKey) {
                             try {
-                                await sock.sendMessage(from, {
-                                    text: `✅ *${cleanTitle}* [${stream.quality}] delivery complete!\n🍿 *Enjoy watching with Youplix Cinema!* ✨`,
-                                    edit: progressMsgKey
-                                });
+                                await sock.sendMessage(from, { delete: progressMsgKey });
                             } catch (e) {}
                         }
                     } else {
@@ -1857,14 +1853,20 @@ ${config.customFooter}`;
                                 } catch (e) {}
                             }
 
-                            const caption = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n${config.customFooter}`;
+                            // 100% Clean document delivery without any caption or footer as requested
                             await sock.sendMessage(from, {
                                 document: { url: dlResult.filePath },
                                 mimetype: dlResult.mimetype,
-                                fileName: dlResult.fileName,
-                                caption: caption
+                                fileName: dlResult.fileName
                             }, { quoted: msg });
                             console.log(`✅ [DIRECT MOVIE DELIVERED]: ${dlResult.fileName} (${dlResult.sizeFormatted})`);
+
+                            // Auto-delete the progress message after delivery so chat stays completely clean!
+                            if (progressMsgKey) {
+                                try {
+                                    await sock.sendMessage(from, { delete: progressMsgKey });
+                                } catch (delErr) {}
+                            }
                         } catch (sendDocErr) {
                             console.error('Direct movie send error:', sendDocErr.message);
                             await sock.sendMessage(from, { text: `❌ WhatsApp file delivery error: ${sendDocErr.message}` }, { quoted: msg });
