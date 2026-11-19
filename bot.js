@@ -2153,23 +2153,41 @@ ${streamInfo.streamUrl}
                     const isSeries = cmd === 'series';
                     const isAnime = cmd === 'anime';
                     const isBollywood = cmd === 'bollywood';
+                    const preferredType = (isSeries || isAnime) ? 'series' : 'movie';
+
                     let season = 1;
                     let episode = 1;
-                    let cleanQuery = query;
+                    let cleanQuery = query.trim();
 
-                    if (isSeries) {
-                        const sMatch = query.match(/s([0-9]+)\s*e([0-9]+)/i) || query.match(/([0-9]+)\s+([0-9]+)$/);
-                        if (sMatch) {
-                            season = parseInt(sMatch[1], 10);
-                            episode = parseInt(sMatch[2], 10);
-                            cleanQuery = query.replace(sMatch[0], '').trim();
+                    if (isSeries || isAnime) {
+                        const seMatch = cleanQuery.match(/\bs([0-9]{1,2})\s*e([0-9]{1,3})\b/i);
+                        const wordsMatch = cleanQuery.match(/\bseason\s*([0-9]{1,2})\s*(?:episode|ep)?\s*([0-9]{1,3})?\b/i);
+                        const numMatch = cleanQuery.match(/\b([0-9]{1,2})\s+([0-9]{1,3})$/);
+                        const sOnlyMatch = cleanQuery.match(/\b(?:s|season)\s*([0-9]{1,2})\b/i);
+
+                        if (seMatch) {
+                            season = parseInt(seMatch[1], 10);
+                            episode = parseInt(seMatch[2], 10);
+                            cleanQuery = cleanQuery.replace(seMatch[0], '').trim();
+                        } else if (wordsMatch) {
+                            season = parseInt(wordsMatch[1], 10);
+                            episode = wordsMatch[2] ? parseInt(wordsMatch[2], 10) : 1;
+                            cleanQuery = cleanQuery.replace(wordsMatch[0], '').trim();
+                        } else if (numMatch) {
+                            season = parseInt(numMatch[1], 10);
+                            episode = parseInt(numMatch[2], 10);
+                            cleanQuery = cleanQuery.replace(numMatch[0], '').trim();
+                        } else if (sOnlyMatch) {
+                            season = parseInt(sOnlyMatch[1], 10);
+                            episode = 1;
+                            cleanQuery = cleanQuery.replace(sOnlyMatch[0], '').trim();
                         }
                     }
 
-                    const searchCategory = isAnime ? 'GokuHD Anime Hub' : (isBollywood ? 'RogMovies Bollywood' : 'Cinema & Series');
-                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"...*\nPlease wait...` }, { quoted: msg });
+                    const searchCategory = isAnime ? 'GokuHD Anime Hub' : (isBollywood ? 'RogMovies Bollywood' : (isSeries ? 'Series Hub' : 'Cinema Engine'));
+                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"${(isSeries || isAnime) ? ` (S${season} E${episode})` : ''}...*\nPlease wait...` }, { quoted: msg });
 
-                    const metaRes = await searchCinemeta(cleanQuery);
+                    const metaRes = await searchCinemeta(cleanQuery, preferredType);
                     if (!metaRes.success || !metaRes.imdbId) {
                         try {
                             await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"`, edit: statusMsg.key });
@@ -2179,7 +2197,7 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    const type = isSeries ? 'series' : (metaRes.type || 'movie');
+                    const type = (isSeries || isAnime) ? (metaRes.type || 'series') : (metaRes.type || 'movie');
                     const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
 
                     if (!streamRes.success || streamRes.streams.length === 0) {
