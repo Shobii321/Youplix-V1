@@ -1856,14 +1856,11 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     }
 
                     if (dlResult.isLinkOnly) {
-                        const movieMsg = 
-`🎬 *${dlResult.fileName}*
-📦 *Size:* ${dlResult.sizeFormatted}
-
-⚡ *High-Speed Direct Download:*
-${dlResult.downloadUrl}
-
-${config.customFooter}`;
+                        const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                        let movieMsg = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n⚡ *High-Speed Direct Download:*\n${dlResult.downloadUrl}`;
+                        if (!isFooterOff && config.customFooter) {
+                            movieMsg += `\n\n${config.customFooter}`;
+                        }
                         await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
                     } else if (dlResult.filePath) {
                         try {
