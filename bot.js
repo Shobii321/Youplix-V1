@@ -1123,7 +1123,30 @@ async function startBot() {
                         await sock.sendMessage(from, { text: `❌ Download failed or file was empty.` }, { quoted: msg });
                     }
                 } catch (err) {
-                    await sock.sendMessage(from, { text: `❌ Aria2c Download Error: ${err.message}` }, { quoted: msg });
+                    console.error('Torrent download error:', err.message);
+                    try {
+                        if (progressMsgKey) {
+                            await sock.sendMessage(from, {
+                                text: `⚡ *Torrent seeds timed out.* Switching to *10StarHD / Vegamovies High-Speed CDN*...\n⏳ _Please wait 10-20 seconds..._`,
+                                edit: progressMsgKey
+                            });
+                        }
+                        const webFallback = await downloadMovieWebFile(cleanTitle);
+                        if (webFallback && webFallback.success && webFallback.filePath) {
+                            if (progressMsgKey) {
+                                try { await sock.sendMessage(from, { delete: progressMsgKey }); } catch (e) {}
+                            }
+                            await sock.sendMessage(from, {
+                                document: { url: webFallback.filePath },
+                                mimetype: webFallback.mimetype,
+                                fileName: webFallback.fileName
+                            }, { quoted: msg });
+                            console.log(`✅ [FALLBACK MOVIE DELIVERED]: ${webFallback.fileName}`);
+                            return;
+                        }
+                    } catch (fbErr) {}
+
+                    await sock.sendMessage(from, { text: `❌ Download Error: ${err.message}\n💡 _Tip: Try direct web command: \`.10starhd ${cleanTitle}\`_` }, { quoted: msg });
                 } finally {
                     // ZERO-DISK-LEAK: Clean up temp directory immediately
                     cleanupJobDir(jobDir);
