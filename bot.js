@@ -1805,17 +1805,17 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     return;
                 }
 
-                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'ssrmovies') {
+                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'rogmovies' || cmd === 'gokuhd') {
                     if (!query) {
                         await sock.sendMessage(from, {
-                            text: `🍿 *Usage:*\n• Direct Link: \`${prefix}dlmovie <link>\`\n• Search Website: \`${prefix}dlmovie vegamovies <movie name>\`\n• Search Universal: \`${prefix}dlmovie <movie name>\`\n\n*Example:* \`${prefix}dlmovie vegamovies deadpool\` ya \`${prefix}dlmovie avatar\``
+                            text: `🍿 *Usage:*\n• Universal Search: \`${prefix}dlmovie <movie name>\`\n• 10StarHD: \`${prefix}10starhd <movie name>\` ya \`${prefix}dlmovie 10starhd <movie name>\`\n• Vegamovies: \`${prefix}vegamovies <movie name>\`\n• RogMovies (Bollywood): \`${prefix}rogmovies <movie name>\`\n• GokuHD (Anime): \`${prefix}gokuhd <anime name>\`\n• Direct Link: \`${prefix}dlmovie <link>\`\n\n*Example:* \`${prefix}10starhd mirzapur\` ya \`${prefix}dlmovie 10starhd pushpa\``
                         }, { quoted: msg });
                         return;
                     }
 
                     await sock.sendMessage(from, { text: `🔍 *Searching & Fetching Movie:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
 
-                    const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies') ? cmd : null;
+                    const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'rogmovies' || cmd === 'gokuhd') ? cmd : null;
                     const dlResult = await downloadMovieWebFile(query, siteParam);
 
                     if (!dlResult.success) {
