@@ -1813,10 +1813,23 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                         return;
                     }
 
-                    await sock.sendMessage(from, { text: `🔍 *Searching & Fetching Movie:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
+                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching & Fetching Movie:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
+                    const progressMsgKey = statusMsg?.key;
+                    let lastProgressEdit = 0;
+
+                    const onProgress = async (prog) => {
+                        const now = Date.now();
+                        if (now - lastProgressEdit >= 3500 && progressMsgKey) {
+                            lastProgressEdit = now;
+                            try {
+                                const cardText = createProgressCard(query, prog);
+                                await sock.sendMessage(from, { text: cardText, edit: progressMsgKey });
+                            } catch (e) {}
+                        }
+                    };
 
                     const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'rogmovies' || cmd === 'gokuhd') ? cmd : null;
-                    const dlResult = await downloadMovieWebFile(query, siteParam);
+                    const dlResult = await downloadMovieWebFile(query, siteParam, onProgress);
 
                     if (!dlResult.success) {
                         await sock.sendMessage(from, { text: dlResult.message || '❌ Movie download link extract nahi ho saka.' }, { quoted: msg });
@@ -1835,6 +1848,15 @@ ${config.customFooter}`;
                         await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
                     } else if (dlResult.filePath) {
                         try {
+                            if (progressMsgKey) {
+                                try {
+                                    await sock.sendMessage(from, {
+                                        text: `⚡ *Download Complete (${dlResult.sizeFormatted})!* 📤\n_Sending document file to WhatsApp chat, please wait..._`,
+                                        edit: progressMsgKey
+                                    });
+                                } catch (e) {}
+                            }
+
                             const caption = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n${config.customFooter}`;
                             await sock.sendMessage(from, {
                                 document: { url: dlResult.filePath },
