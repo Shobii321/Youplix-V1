@@ -988,9 +988,10 @@ async function startBot() {
 
                             if (progressMsgKey) {
                                 try {
-                                    const splitNote = fileParts.length > 1 ? ` (Split into ${fileParts.length} parts for WhatsApp)` : '';
+                                    const { createUploadingCard } = require('./lib/kumail_ui');
+                                    const uploadingCard = createUploadingCard(dlResult.fileName || movieName, dlResult.sizeFormatted);
                                     await sock.sendMessage(from, {
-                                        text: `⚡ *Download Complete (${dlResult.sizeFormatted})!* 📤${splitNote}\n_Sending document file${fileParts.length > 1 ? 's' : ''} to WhatsApp chat, please wait..._`,
+                                        text: uploadingCard,
                                         edit: progressMsgKey
                                     });
                                 } catch (e) {}
@@ -1004,8 +1005,14 @@ async function startBot() {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
                                     fileName: partName
-                                });
+                                }, { quoted: msg });
                                 await delay(1500);
+                            }
+
+                            if (progressMsgKey) {
+                                try {
+                                    await sock.sendMessage(from, { delete: progressMsgKey });
+                                } catch (delErr) {}
                             }
                         } catch (sendErr) {
                             console.error('[SOURCE SELECT SEND ERROR]:', sendErr.message);
@@ -1914,15 +1921,15 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     return;
                 }
 
-                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'rogmovies' || cmd === 'gokuhd') {
+                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'vegamovis' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'filmyzilla' || cmd === 'filmyworld' || cmd === 'desicinemas' || cmd === 'desicinema' || cmd === 'filmyfly' || cmd === 'moviesdrive' || cmd === 'mp4movies' || cmd === 'mp4moviez' || cmd === 'netmirror' || cmd === 'zeefliz' || cmd === 'rogmovies' || cmd === 'gokuhd') {
                     if (!query) {
                         await sock.sendMessage(from, {
-                            text: `🍿 *Usage:*\n• 10StarHD: \`${prefix}10starhd <movie name>\`\n• HDHub4u: \`${prefix}hdhub4u <movie name>\`\n• KatMovieHD: \`${prefix}katmoviehd <movie name>\`\n• Vegamovies: \`${prefix}vegamovies <movie name>\`\n• Bolly4u: \`${prefix}bolly4u <movie name>\`\n• Universal Search: \`${prefix}dlmovie <movie name>\`\n• Direct Link: \`${prefix}dlmovie <link>\`\n\n*Example:* \`${prefix}10starhd mirzapur\` ya \`${prefix}hdhub4u pushpa\``
+                            text: `🍿 *Usage:*\n• 10StarHD: \`${prefix}10starhd <movie name>\`\n• HDHub4u: \`${prefix}hdhub4u <movie name>\`\n• VegaMovies: \`${prefix}vegamovies <movie name>\`\n• KatMovieHD: \`${prefix}katmoviehd <movie name>\`\n• Bolly4u: \`${prefix}bolly4u <movie name>\`\n• FilmyZilla: \`${prefix}filmyzilla <movie name>\`\n• DesiCinemas: \`${prefix}desicinemas <movie name>\`\n• FilmyFly: \`${prefix}filmyfly <movie name>\`\n• MoviesDrive: \`${prefix}moviesdrive <movie name>\`\n• Universal Search: \`${prefix}dlmovie <movie name>\`\n\n*Example:* \`${prefix}hdhub4u pushpa\` ya \`${prefix}vegamovies mirzapur\``
                         }, { quoted: msg });
                         return;
                     }
 
-                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching & Fetching Movie:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
+                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching & Fetching:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
                     const progressMsgKey = statusMsg?.key;
                     let lastProgressEdit = 0;
 
@@ -1937,7 +1944,7 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                         }
                     };
 
-                    const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'rogmovies' || cmd === 'gokuhd') ? cmd : null;
+                    const siteParam = (cmd !== 'dlmovie' && cmd !== 'webdl') ? cmd : null;
                     const dlResult = await downloadMovieWebFile(query, siteParam, onProgress);
 
                     if (!dlResult.success) {
@@ -1964,9 +1971,10 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
 
                             if (progressMsgKey) {
                                 try {
-                                    const splitNote = fileParts.length > 1 ? ` (Split into ${fileParts.length} parts for WhatsApp)` : '';
+                                    const { createUploadingCard } = require('./lib/kumail_ui');
+                                    const uploadingCard = createUploadingCard(dlResult.fileName || query, dlResult.sizeFormatted);
                                     await sock.sendMessage(from, {
-                                        text: `⚡ *Download Complete (${dlResult.sizeFormatted})!* 📤${splitNote}\n_Sending document file${fileParts.length > 1 ? 's' : ''} to WhatsApp chat, please wait..._`,
+                                        text: uploadingCard,
                                         edit: progressMsgKey
                                     });
                                 } catch (e) {}
@@ -2481,10 +2489,11 @@ ${streamInfo.streamUrl}
 
                     // Display Interactive Source Selection Menu for Movies & Series
                     const sources = [
+                        { id: 'hdhub4u', name: 'HDHub4u', icon: '🚀', tag: 'HubCloud / 4K / 1080p / 720p', cmd: `${prefix}hdhub4u` },
+                        { id: 'vegamovies', name: 'VegaMovies', icon: '⚡', tag: 'V-Cloud / Dual Audio / 720p', cmd: `${prefix}vegamovies` },
                         { id: '10starhd', name: '10StarHD', icon: '🌟', tag: 'Fast Cloud / 720p', cmd: `${prefix}10starhd` },
-                        { id: 'hdhub4u', name: 'HDHub4u', icon: '🚀', tag: 'HubCloud / 1080p / 4K', cmd: `${prefix}hdhub4u` },
-                        { id: 'katmoviehd', name: 'KatMovieHD', icon: '⚡', tag: 'Fast Direct / Dual Audio', cmd: `${prefix}katmoviehd` },
-                        { id: 'vegamovies', name: 'VegaMovies', icon: '🎯', tag: 'V-Cloud / Web-DL', cmd: `${prefix}vegamovies` },
+                        { id: 'filmyzilla', name: 'FilmyZilla', icon: '🎯', tag: 'Google CDN Direct Stream', cmd: `${prefix}filmyzilla` },
+                        { id: 'katmoviehd', name: 'KatMovieHD', icon: '🔥', tag: 'Fast Direct / Web-DL', cmd: `${prefix}katmoviehd` },
                         { id: 'bolly4u', name: 'Bolly4u', icon: '🍿', tag: 'High Speed Direct', cmd: `${prefix}bolly4u` }
                     ];
 
