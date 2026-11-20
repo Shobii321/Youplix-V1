@@ -27,6 +27,7 @@ const {
     createEpisodeSelectionCard,
     createProgressCard, 
     createAdultSelectionCard,
+    createSourceSelectionCard,
     checkUserSelection 
 } = require('./lib/kumail_ui');
 const {
@@ -929,6 +930,95 @@ async function startBot() {
             if (selection) {
                 const { session, stream, item } = selection;
 
+                // Handle Interactive Movie / Series Source Selection (10StarHD, HDHub4u, KatMovieHD, VegaMovies, Bolly4u, etc.)
+                if (session.type === 'source_select') {
+                    const chosenSource = selection.source || (session.sources && session.sources[selection.index - 1]);
+                    const movieName = session.movieName;
+                    const siteParam = chosenSource?.id || '10starhd';
+
+                    let progressMsgKey = session.menuMsgKey;
+                    const initialText = `🔍 *Fetching "${movieName}" from ${chosenSource?.name || 'High-Speed Cloud'}...*\n⏳ _Please wait 10-20 seconds..._`;
+                    if (progressMsgKey) {
+                        try {
+                            await sock.sendMessage(from, { text: initialText, edit: progressMsgKey });
+                        } catch (e) {
+                            const p = await sock.sendMessage(from, { text: initialText }, { quoted: msg });
+                            progressMsgKey = p?.key;
+                        }
+                    } else {
+                        const p = await sock.sendMessage(from, { text: initialText }, { quoted: msg });
+                        progressMsgKey = p?.key;
+                    }
+
+                    let lastProgressEdit = 0;
+                    const onProgress = async (prog) => {
+                        const now = Date.now();
+                        if (now - lastProgressEdit >= 3500 && progressMsgKey) {
+                            lastProgressEdit = now;
+                            try {
+                                const cardText = createProgressCard(movieName, prog);
+                                await sock.sendMessage(from, { text: cardText, edit: progressMsgKey });
+                            } catch (e) {}
+                        }
+                    };
+
+                    const dlResult = await downloadMovieWebFile(movieName, siteParam, onProgress);
+
+                    if (!dlResult.success) {
+                        await sock.sendMessage(from, { text: dlResult.message || `❌ "${movieName}" on ${chosenSource?.name || siteParam} nahi mili.` }, { quoted: msg });
+                        return;
+                    }
+
+                    if (dlResult.isLinkOnly) {
+                        const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                        let movieMsg = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n⚡ *High-Speed Direct Download:*\n${dlResult.downloadUrl}`;
+                        if (dlResult.sizeBytes > 2000 * 1024 * 1024) {
+                            movieMsg += `\n\n💡 _Note: Ye file WhatsApp limit (2 GB) se bari hai (${dlResult.sizeFormatted}), is liye direct high-speed link diya gaya hai (1 click me download ho jayegi)!_`;
+                        }
+                        if (!isFooterOff && config.customFooter) {
+                            movieMsg += `\n\n${config.customFooter}`;
+                        }
+                        await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
+                    } else if (dlResult.filePath || (dlResult.parts && dlResult.parts.length > 0)) {
+                        try {
+                            const { splitLargeFile } = require('./lib/cinema_downloader');
+                            const fileParts = (dlResult.parts && dlResult.parts.length > 0)
+                                ? dlResult.parts
+                                : splitLargeFile(dlResult.filePath, 1950 * 1024 * 1024);
+
+                            if (progressMsgKey) {
+                                try {
+                                    const splitNote = fileParts.length > 1 ? ` (Split into ${fileParts.length} parts for WhatsApp)` : '';
+                                    await sock.sendMessage(from, {
+                                        text: `⚡ *Download Complete (${dlResult.sizeFormatted})!* 📤${splitNote}\n_Sending document file${fileParts.length > 1 ? 's' : ''} to WhatsApp chat, please wait..._`,
+                                        edit: progressMsgKey
+                                    });
+                                } catch (e) {}
+                            }
+
+                            for (let pIdx = 0; pIdx < fileParts.length; pIdx++) {
+                                const currentPart = fileParts[pIdx];
+                                const partName = path.basename(currentPart);
+
+                                await sock.sendMessage(from, {
+                                    document: { url: currentPart },
+                                    mimetype: dlResult.mimetype || 'video/x-matroska',
+                                    fileName: partName
+                                });
+                                await delay(1500);
+                            }
+                        } catch (sendErr) {
+                            console.error('[SOURCE SELECT SEND ERROR]:', sendErr.message);
+                            await sock.sendMessage(from, { text: `❌ Document file send karne me masla aaya: ${sendErr.message}` }, { quoted: msg });
+                        } finally {
+                            if (dlResult.jobDir) {
+                                try { fs.rmSync(dlResult.jobDir, { recursive: true, force: true }); } catch (e) {}
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 // Handle 18+ Adult Video / Web Series Selection
                 if (session.type === 'adult') {
                     const targetItem = item || stream;
@@ -1824,10 +1914,10 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     return;
                 }
 
-                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'rogmovies' || cmd === 'gokuhd') {
+                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'rogmovies' || cmd === 'gokuhd') {
                     if (!query) {
                         await sock.sendMessage(from, {
-                            text: `🍿 *Usage:*\n• Universal Search: \`${prefix}dlmovie <movie name>\`\n• 10StarHD: \`${prefix}10starhd <movie name>\` ya \`${prefix}dlmovie 10starhd <movie name>\`\n• Vegamovies: \`${prefix}vegamovies <movie name>\`\n• RogMovies (Bollywood): \`${prefix}rogmovies <movie name>\`\n• GokuHD (Anime): \`${prefix}gokuhd <anime name>\`\n• Direct Link: \`${prefix}dlmovie <link>\`\n\n*Example:* \`${prefix}10starhd mirzapur\` ya \`${prefix}dlmovie 10starhd pushpa\``
+                            text: `🍿 *Usage:*\n• 10StarHD: \`${prefix}10starhd <movie name>\`\n• HDHub4u: \`${prefix}hdhub4u <movie name>\`\n• KatMovieHD: \`${prefix}katmoviehd <movie name>\`\n• Vegamovies: \`${prefix}vegamovies <movie name>\`\n• Bolly4u: \`${prefix}bolly4u <movie name>\`\n• Universal Search: \`${prefix}dlmovie <movie name>\`\n• Direct Link: \`${prefix}dlmovie <link>\`\n\n*Example:* \`${prefix}10starhd mirzapur\` ya \`${prefix}hdhub4u pushpa\``
                         }, { quoted: msg });
                         return;
                     }
@@ -1847,7 +1937,7 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                         }
                     };
 
-                    const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'rogmovies' || cmd === 'gokuhd') ? cmd : null;
+                    const siteParam = (cmd === 'vegamovies' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'rogmovies' || cmd === 'gokuhd') ? cmd : null;
                     const dlResult = await downloadMovieWebFile(query, siteParam, onProgress);
 
                     if (!dlResult.success) {
@@ -2387,120 +2477,25 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    const isSeries = cmd === 'series';
-                    const isAnime = cmd === 'anime';
-                    const isBollywood = cmd === 'bollywood';
-                    const preferredType = (isSeries || isAnime) ? 'series' : 'movie';
+                    const cleanQuery = query.trim();
 
-                    let season = 1;
-                    let episode = 1;
-                    let cleanQuery = query.trim();
-                    let hasExplicitSeasonOrEp = false;
+                    // Display Interactive Source Selection Menu for Movies & Series
+                    const sources = [
+                        { id: '10starhd', name: '10StarHD', icon: '🌟', tag: 'Fast Cloud / 720p', cmd: `${prefix}10starhd` },
+                        { id: 'hdhub4u', name: 'HDHub4u', icon: '🚀', tag: 'HubCloud / 1080p / 4K', cmd: `${prefix}hdhub4u` },
+                        { id: 'katmoviehd', name: 'KatMovieHD', icon: '⚡', tag: 'Fast Direct / Dual Audio', cmd: `${prefix}katmoviehd` },
+                        { id: 'vegamovies', name: 'VegaMovies', icon: '🎯', tag: 'V-Cloud / Web-DL', cmd: `${prefix}vegamovies` },
+                        { id: 'bolly4u', name: 'Bolly4u', icon: '🍿', tag: 'High Speed Direct', cmd: `${prefix}bolly4u` }
+                    ];
 
-                    if (isSeries || isAnime) {
-                        const seMatch = cleanQuery.match(/\bs([0-9]{1,2})\s*e([0-9]{1,3})\b/i);
-                        const wordsMatch = cleanQuery.match(/\bseason\s*([0-9]{1,2})\s*(?:episode|ep)?\s*([0-9]{1,3})?\b/i);
-                        const numMatch = cleanQuery.match(/\b([0-9]{1,2})\s+([0-9]{1,3})$/);
-                        const sOnlyMatch = cleanQuery.match(/\b(?:s|season)\s*([0-9]{1,2})\b/i);
+                    const sourceCard = createSourceSelectionCard(cleanQuery, sources);
+                    const sentMsg = await sock.sendMessage(from, { text: sourceCard }, { quoted: msg });
 
-                        if (seMatch) {
-                            hasExplicitSeasonOrEp = true;
-                            season = parseInt(seMatch[1], 10);
-                            episode = parseInt(seMatch[2], 10);
-                            cleanQuery = cleanQuery.replace(seMatch[0], '').trim();
-                        } else if (wordsMatch) {
-                            hasExplicitSeasonOrEp = true;
-                            season = parseInt(wordsMatch[1], 10);
-                            episode = wordsMatch[2] ? parseInt(wordsMatch[2], 10) : 1;
-                            cleanQuery = cleanQuery.replace(wordsMatch[0], '').trim();
-                        } else if (numMatch) {
-                            hasExplicitSeasonOrEp = true;
-                            season = parseInt(numMatch[1], 10);
-                            episode = parseInt(numMatch[2], 10);
-                            cleanQuery = cleanQuery.replace(numMatch[0], '').trim();
-                        } else if (sOnlyMatch) {
-                            hasExplicitSeasonOrEp = true;
-                            season = parseInt(sOnlyMatch[1], 10);
-                            episode = 1;
-                            cleanQuery = cleanQuery.replace(sOnlyMatch[0], '').trim();
-                        }
-                    }
-
-                    const searchCategory = isAnime ? 'GokuHD Anime Hub' : (isBollywood ? 'RogMovies Bollywood' : (isSeries ? 'Series Hub' : 'Cinema Engine'));
-                    const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"${hasExplicitSeasonOrEp ? ` (S${season} E${episode})` : ''}...*\nPlease wait...` }, { quoted: msg });
-
-                    const metaRes = await searchCinemeta(cleanQuery, preferredType);
-                    if (!metaRes.success || !metaRes.imdbId) {
-                        try {
-                            await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"`, edit: statusMsg.key });
-                        } catch (e) {
-                            await sock.sendMessage(from, { text: metaRes.message || `❌ Koi movie ya series nahi mili: "${cleanQuery}"` }, { quoted: msg });
-                        }
-                        return;
-                    }
-
-                    // If user searched a Series without explicit season/episode, show Seasons Selection Card!
-                    if (!hasExplicitSeasonOrEp && (isSeries || isAnime) && Array.isArray(metaRes.videos) && metaRes.videos.length > 0) {
-                        const seasonsMap = {};
-                        for (const v of metaRes.videos) {
-                            if (!v.season || v.season < 1) continue;
-                            if (!seasonsMap[v.season]) seasonsMap[v.season] = [];
-                            seasonsMap[v.season].push({
-                                episode: v.episode || v.number,
-                                title: v.name || ('Episode ' + (v.episode || v.number))
-                            });
-                        }
-
-                        if (Object.keys(seasonsMap).length > 0) {
-                            const seasonCard = createSeasonSelectionCard(metaRes, seasonsMap);
-                            let seasonMenuKey = statusMsg.key;
-                            try {
-                                await sock.sendMessage(from, { text: seasonCard, edit: statusMsg.key });
-                            } catch (e) {
-                                const s = await sock.sendMessage(from, { text: seasonCard }, { quoted: msg });
-                                seasonMenuKey = s?.key;
-                            }
-
-                            saveUserSession(sender, {
-                                type: 'series_flow',
-                                step: 'season_select',
-                                metadata: metaRes,
-                                seasonsMap,
-                                menuMsgKey: seasonMenuKey
-                            });
-                            return;
-                        }
-                    }
-
-                    const type = (isSeries || isAnime) ? (metaRes.type || 'series') : (metaRes.type || 'movie');
-                    const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
-
-                    if (!streamRes.success || streamRes.streams.length === 0) {
-                        const cleanMovieCaption = cleanCaption(metaRes.caption, config.customFooter, config.blockedList);
-                        try {
-                            await sock.sendMessage(from, { text: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile (ya tamam streams 2GB WhatsApp limit se badi theen). Dusra naam try karein._`, edit: statusMsg.key });
-                        } catch (e) {
-                            await sock.sendMessage(from, { text: `${cleanMovieCaption}\n\n⚠️ _Torrentio par direct streams nahi mile (ya tamam streams 2GB WhatsApp limit se badi theen). Dusra naam try karein._` }, { quoted: msg });
-                        }
-                        return;
-                    }
-
-                    const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
-                    // In-place edit status message into quality card (ZERO extra messages, ZERO deletions!)
-                    let menuKey = statusMsg.key;
-                    try {
-                        await sock.sendMessage(from, { text: qualityCard, edit: statusMsg.key });
-                    } catch (e) {
-                        const sentCard = await sock.sendMessage(from, { text: qualityCard }, { quoted: msg });
-                        menuKey = sentCard?.key;
-                    }
-
-                    // Save interactive session for user selection (1, 2, 3) with menuMsgKey
                     saveUserSession(sender, {
-                        metadata: metaRes,
-                        streams: streamRes.streams,
-                        title: metaRes.title,
-                        menuMsgKey: menuKey
+                        type: 'source_select',
+                        movieName: cleanQuery,
+                        sources: sources,
+                        menuMsgKey: sentMsg?.key
                     });
                     return;
                 }
