@@ -1858,6 +1858,9 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     if (dlResult.isLinkOnly) {
                         const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
                         let movieMsg = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n⚡ *High-Speed Direct Download:*\n${dlResult.downloadUrl}`;
+                        if (dlResult.sizeBytes > 2000 * 1024 * 1024) {
+                            movieMsg += `\n\n💡 _Note: Ye file WhatsApp limit (2 GB) se bari hai (${dlResult.sizeFormatted}), is liye direct high-speed link diya gaya hai (1 click me download ho jayegi)!_`;
+                        }
                         if (!isFooterOff && config.customFooter) {
                             movieMsg += `\n\n${config.customFooter}`;
                         }
