@@ -1865,24 +1865,35 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                             movieMsg += `\n\n${config.customFooter}`;
                         }
                         await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
-                    } else if (dlResult.filePath) {
+                    } else if (dlResult.filePath || (dlResult.parts && dlResult.parts.length > 0)) {
                         try {
+                            const { splitLargeFile } = require('./lib/cinema_downloader');
+                            const fileParts = (dlResult.parts && dlResult.parts.length > 0)
+                                ? dlResult.parts
+                                : splitLargeFile(dlResult.filePath, 1950 * 1024 * 1024);
+
                             if (progressMsgKey) {
                                 try {
+                                    const splitNote = fileParts.length > 1 ? ` (Split into ${fileParts.length} parts for WhatsApp)` : '';
                                     await sock.sendMessage(from, {
-                                        text: `⚡ *Download Complete (${dlResult.sizeFormatted})!* 📤\n_Sending document file to WhatsApp chat, please wait..._`,
+                                        text: `⚡ *Download Complete (${dlResult.sizeFormatted})!* 📤${splitNote}\n_Sending document file${fileParts.length > 1 ? 's' : ''} to WhatsApp chat, please wait..._`,
                                         edit: progressMsgKey
                                     });
                                 } catch (e) {}
                             }
 
                             // 100% Clean document delivery without any caption or footer as requested
-                            await sock.sendMessage(from, {
-                                document: { url: dlResult.filePath },
-                                mimetype: dlResult.mimetype,
-                                fileName: dlResult.fileName
-                            }, { quoted: msg });
-                            console.log(`✅ [DIRECT MOVIE DELIVERED]: ${dlResult.fileName} (${dlResult.sizeFormatted})`);
+                            for (let pIdx = 0; pIdx < fileParts.length; pIdx++) {
+                                const currentPart = fileParts[pIdx];
+                                const partName = path.basename(currentPart);
+
+                                await sock.sendMessage(from, {
+                                    document: { url: currentPart },
+                                    mimetype: dlResult.mimetype || 'video/x-matroska',
+                                    fileName: partName
+                                }, { quoted: msg });
+                                console.log(`✅ [DIRECT MOVIE DELIVERED]: ${partName} (${pIdx + 1}/${fileParts.length})`);
+                            }
 
                             // Auto-delete the progress message after delivery so chat stays completely clean!
                             if (progressMsgKey) {
