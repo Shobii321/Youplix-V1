@@ -80,24 +80,30 @@ function renderCinemaPage(prefix = '.') {
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 • \`${prefix}movie <name>\`
-  Search movies & view 1080p/720p/480p streams
+  All movies (Hollywood, Bollywood, South Hindi, Dual Audio)
 
-• \`${prefix}series <name> [s] [e]\`
-  Search TV shows, web series & episodes
+• \`${prefix}series <name>\`
+  Complete TV shows & web series (Seasons, Episodes & ZIP Archive)
 
-• \`${prefix}dlmovie <name/url>\`
-  Direct VegaMovies / SSRMovies downloader
+• \`${prefix}10starhd <name>\`
+  Dedicated 10StarHD scraper (Direct 720p/1080p Cloud)
+
+• \`${prefix}hdhub4u <name>\`
+  Dedicated HDHub4u scraper (HubCloud 4K/1080p R2 Streams)
+
+• \`${prefix}vegamovies <name>\`
+  Dedicated VegaMovies scraper (V-Cloud & Pixeldrain Streams)
+
+• \`${prefix}filmyzilla <name>\`
+  Dedicated FilmyZilla scraper (Google CDN 10Gbps Streams)
 
 • \`${prefix}poster <name>\`
   Fetch official poster, plot & IMDb details
 
-• \`${prefix}tmdb <name>\`
-  TMDB cinema database details lookup
-
 • \`/18+ <link/query>\`
   Adult streaming & web series downloader
 
-💡 _Aliases: \`${prefix}film\`, \`${prefix}webdl\`, \`${prefix}vegamovies\`, \`${prefix}ssrmovies\`_
+💡 _Aliases: \`${prefix}movies\`, \`${prefix}webseries\`, \`${prefix}bolly4u\`, \`${prefix}desicinemas\`_
 
 ${renderNavControls()}
 
