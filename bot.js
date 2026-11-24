@@ -565,8 +565,9 @@ async function startBot() {
         syncFullHistory: false,
         generateHighQualityLinkPreview: true,
         keepAliveIntervalMs: 25000,
-        connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 60000,
+        connectTimeoutMs: 120000,
+        defaultQueryTimeoutMs: 120000,
+        mediaUploadTimeoutMs: 1200000, // 20 minutes for massive 1GB - 2GB document uploads!
         emitOwnEvents: true,
         fireInitQueries: true
     });
@@ -857,8 +858,44 @@ async function startBot() {
                     if (trimmedText === '0' || lowerText === 'zip' || lowerText === 'all') {
                         clearUserSession(sender);
                         const waitMsg = await sock.sendMessage(from, { text: `📦 *Searching Full Season ${activeSeriesSession.season} Archive (.zip) for "${activeSeriesSession.metadata.title}"...*` }, { quoted: msg });
-                        const streamRes = await fetchTorrentioStreams(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, 1);
-                        if (!streamRes.success || streamRes.streams.length === 0) {
+                        let streamRes = await fetchTorrentioStreams(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, 1);
+                        
+                        let sortedStreams = [];
+                        if (streamRes.success && Array.isArray(streamRes.streams) && streamRes.streams.length > 0) {
+                            // Sort season packs and largest size to the top so user gets the whole season archive
+                            sortedStreams = [...streamRes.streams].sort((a, b) => {
+                                const aText = ((a.rawTitle || '') + ' ' + (a.name || '')).toLowerCase();
+                                const bText = ((b.rawTitle || '') + ' ' + (b.name || '')).toLowerCase();
+                                const aIsPack = /complete|all\s*\d+|pack|season\s*\d+/i.test(aText);
+                                const bIsPack = /complete|all\s*\d+|pack|season\s*\d+/i.test(bText);
+                                if (aIsPack && !bIsPack) return -1;
+                                if (!aIsPack && bIsPack) return 1;
+                                return (b.seeds || 0) - (a.seeds || 0);
+                            });
+                        }
+
+                        if (sortedStreams.length === 0) {
+                            // Fallback to high-speed web scraper for full season
+                            try {
+                                const webDl = await downloadMovieWebFile(`${activeSeriesSession.metadata.title} Season ${activeSeriesSession.season}`);
+                                if (webDl && webDl.success) {
+                                    if (waitMsg?.key) { try { await sock.sendMessage(from, { delete: waitMsg.key }); } catch (e) {} }
+                                    const parts = (webDl.parts && webDl.parts.length > 0) ? webDl.parts : [webDl.filePath];
+                                    for (const p of parts) {
+                                        if (p && fs.existsSync(p)) {
+                                            await sock.sendMessage(from, {
+                                                document: { url: p },
+                                                mimetype: webDl.mimetype || 'video/x-matroska',
+                                                fileName: path.basename(p),
+                                                caption: `🎬 *${activeSeriesSession.metadata.title} Season ${activeSeriesSession.season}*`
+                                            }, { quoted: msg });
+                                            await delay(2000);
+                                        }
+                                    }
+                                    return;
+                                }
+                            } catch (fbE) {}
+
                             await sock.sendMessage(from, { text: `❌ Season ${activeSeriesSession.season} archive nahi mila. Kripya individual episode select karein.` }, { quoted: msg });
                             return;
                         }
@@ -867,7 +904,7 @@ async function startBot() {
                             title: `${activeSeriesSession.metadata.title} Season ${activeSeriesSession.season} (Full Archive)`,
                             year: activeSeriesSession.metadata.year,
                             rating: activeSeriesSession.metadata.rating
-                        }, streamRes.streams);
+                        }, sortedStreams);
 
                         let qKey = waitMsg?.key;
                         try {
@@ -880,7 +917,7 @@ async function startBot() {
                         saveUserSession(sender, {
                             type: 'movie',
                             metadata: activeSeriesSession.metadata,
-                            streams: streamRes.streams,
+                            streams: sortedStreams,
                             title: `${activeSeriesSession.metadata.title}_Season_${activeSeriesSession.season}`,
                             menuMsgKey: qKey
                         });
@@ -1001,12 +1038,19 @@ async function startBot() {
                                 const currentPart = fileParts[pIdx];
                                 const partName = path.basename(currentPart);
 
+                                let partCaption = `🎬 *${path.parse(partName).name}*`;
+                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                                if (!isFooterOff && config.customFooter) {
+                                    partCaption += `\n\n${config.customFooter}`;
+                                }
+
                                 await sock.sendMessage(from, {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
-                                    fileName: partName
+                                    fileName: partName,
+                                    caption: partCaption
                                 }, { quoted: msg });
-                                await delay(1500);
+                                await delay(2000);
                             }
 
                             if (progressMsgKey) {
@@ -1173,40 +1217,65 @@ async function startBot() {
                     const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
-                        if (progressMsgKey) {
-                            try {
-                                await sock.sendMessage(from, {
-                                    text: `⚡ *Download Complete!* Uploading full-quality document to WhatsApp...`,
-                                    edit: progressMsgKey
-                                });
-                            } catch (e) {}
-                        }
-
                         // Check if multiple episodes were extracted (e.g. from season .zip or multi-file season pack)
                         const allVideos = findAllDownloadedVideos(jobDir);
-                        const mediaList = allVideos.length > 1 ? allVideos : [{ path: result.filePath, name: `${cleanTitle}_${stream.quality}` }];
+                        const mediaList = allVideos.length > 0 ? allVideos : [{ path: result.filePath, name: `${cleanTitle}_${stream.quality}` }];
+
+                        console.log(`📦 [DELIVERY PREP]: Found ${mediaList.length} media item(s) to upload for "${cleanTitle}".`);
 
                         for (let epIdx = 0; epIdx < mediaList.length; epIdx++) {
                             const mediaItem = mediaList[epIdx];
                             const epName = mediaList.length > 1 ? path.parse(mediaItem.name).name : `${cleanTitle}_${stream.quality}`;
-                            const parts = splitLargeFile(mediaItem.path);
+                            const itemStat = fs.existsSync(mediaItem.path) ? fs.statSync(mediaItem.path) : null;
+                            const itemSizeBytes = itemStat ? itemStat.size : 0;
+                            const itemSizeFormatted = itemSizeBytes > 0 ? formatBytes(itemSizeBytes) : '';
+
+                            if (progressMsgKey) {
+                                try {
+                                    const uploadText = mediaList.length > 1
+                                        ? `📤 *Uploading Episode ${epIdx + 1} of ${mediaList.length}:*\n🎬 *${epName}* ${itemSizeFormatted ? `(${itemSizeFormatted})` : ''}\n⏳ _Sending full-quality document to WhatsApp..._`
+                                        : `📤 *Uploading Movie to WhatsApp:*\n🎬 *${epName}* ${itemSizeFormatted ? `(${itemSizeFormatted})` : ''}\n⏳ _Sending full-quality document..._`;
+                                    await sock.sendMessage(from, {
+                                        text: uploadText,
+                                        edit: progressMsgKey
+                                    });
+                                } catch (e) {}
+                            }
+
+                            const parts = splitLargeFile(mediaItem.path, 1950 * 1024 * 1024);
 
                             for (let i = 0; i < parts.length; i++) {
                                 const partPath = parts[i];
                                 const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
+                                const realExt = (path.extname(partPath) || path.extname(mediaItem.path) || '.mkv').toLowerCase();
+
+                                let correctMime = 'video/x-matroska';
+                                if (realExt === '.mp4') correctMime = 'video/mp4';
+                                else if (realExt === '.webm') correctMime = 'video/webm';
+                                else if (realExt === '.zip') correctMime = 'application/zip';
+                                else if (realExt === '.avi') correctMime = 'video/x-msvideo';
 
                                 // 100% clean document caption as requested by user
                                 let docCaption = `🎬 *${epName}*${partLabel}`;
                                 const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                                if (!isFooterOff) {
+                                if (!isFooterOff && config.customFooter) {
                                     docCaption += `\n\n${config.customFooter}`;
                                 }
 
-                                await sock.sendMessage(from, {
-                                    document: { url: partPath },
-                                    mimetype: 'video/mp4',
-                                    fileName: `${epName}${partLabel}.mp4`
-                                });
+                                try {
+                                    await sock.sendMessage(from, {
+                                        document: { url: partPath },
+                                        mimetype: correctMime,
+                                        fileName: `${epName}${partLabel}${realExt}`,
+                                        caption: docCaption
+                                    }, { quoted: msg });
+                                    console.log(`✅ [MEDIA DELIVERED]: ${epName}${partLabel}${realExt}`);
+                                } catch (sendErr) {
+                                    console.error(`[MEDIA DELIVERY ERROR ${epName}]:`, sendErr.message);
+                                    await sock.sendMessage(from, { text: `⚠️ *${epName}* bhejte waqt masla aaya: ${sendErr.message}` }, { quoted: msg });
+                                }
+
+                                await delay(2500);
                             }
                         }
 
@@ -1980,17 +2049,24 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                                 } catch (e) {}
                             }
 
-                            // 100% Clean document delivery without any caption or footer as requested
                             for (let pIdx = 0; pIdx < fileParts.length; pIdx++) {
                                 const currentPart = fileParts[pIdx];
                                 const partName = path.basename(currentPart);
 
+                                let partCaption = `🎬 *${path.parse(partName).name}*`;
+                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                                if (!isFooterOff && config.customFooter) {
+                                    partCaption += `\n\n${config.customFooter}`;
+                                }
+
                                 await sock.sendMessage(from, {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
-                                    fileName: partName
+                                    fileName: partName,
+                                    caption: partCaption
                                 }, { quoted: msg });
                                 console.log(`✅ [DIRECT MOVIE DELIVERED]: ${partName} (${pIdx + 1}/${fileParts.length})`);
+                                await delay(2000);
                             }
 
                             // Auto-delete the progress message after delivery so chat stays completely clean!
@@ -2645,12 +2721,19 @@ ${streamInfo.streamUrl}
                                 const currentPart = fileParts[pIdx];
                                 const partName = path.basename(currentPart);
 
+                                let partCaption = `🎬 *${path.parse(partName).name}*`;
+                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
+                                if (!isFooterOff && config.customFooter) {
+                                    partCaption += `\n\n${config.customFooter}`;
+                                }
+
                                 await sock.sendMessage(from, {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
-                                    fileName: partName
+                                    fileName: partName,
+                                    caption: partCaption
                                 }, { quoted: msg });
-                                await delay(1500);
+                                await delay(2000);
                             }
 
                             if (progressMsgKey) {
