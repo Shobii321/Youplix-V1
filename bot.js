@@ -78,7 +78,7 @@ let config = {
     ownerNumber: '923270321760',
     pairingNumber: '',
     sessionId: '',
-    customFooter: botEnv.isMain ? POSTER_FOOTER : `🎬 *Posted By Youplix (${botEnv.botName})*`,
+    customFooter: '',
     blockedList: [],
     serverUrl: '',
     filterAds: true,
@@ -94,7 +94,7 @@ if (fs.existsSync(CONFIG_FILE)) {
         config = { ...config, ...loaded };
         if (!Array.isArray(config.routes)) config.routes = [];
         if (!Array.isArray(config.blockedList)) config.blockedList = [];
-        if (!config.customFooter) config.customFooter = POSTER_FOOTER;
+        if (typeof config.customFooter === 'undefined') config.customFooter = '';
     } catch (e) {
         logger.error('Config load error:', e.message);
     }
@@ -886,8 +886,7 @@ async function startBot() {
                                             await sock.sendMessage(from, {
                                                 document: { url: p },
                                                 mimetype: webDl.mimetype || 'video/x-matroska',
-                                                fileName: path.basename(p),
-                                                caption: `🎬 *${activeSeriesSession.metadata.title} Season ${activeSeriesSession.season}*`
+                                                fileName: path.basename(p)
                                             }, { quoted: msg });
                                             await delay(2000);
                                         }
@@ -1012,9 +1011,6 @@ async function startBot() {
                         if (dlResult.sizeBytes > 2000 * 1024 * 1024) {
                             movieMsg += `\n\n💡 _Note: Ye file WhatsApp limit (2 GB) se bari hai (${dlResult.sizeFormatted}), is liye direct high-speed link diya gaya hai (1 click me download ho jayegi)!_`;
                         }
-                        if (!isFooterOff && config.customFooter) {
-                            movieMsg += `\n\n${config.customFooter}`;
-                        }
                         await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
                     } else if (dlResult.filePath || (dlResult.parts && dlResult.parts.length > 0)) {
                         try {
@@ -1038,17 +1034,10 @@ async function startBot() {
                                 const currentPart = fileParts[pIdx];
                                 const partName = path.basename(currentPart);
 
-                                let partCaption = `🎬 *${path.parse(partName).name}*`;
-                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                                if (!isFooterOff && config.customFooter) {
-                                    partCaption += `\n\n${config.customFooter}`;
-                                }
-
                                 await sock.sendMessage(from, {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
-                                    fileName: partName,
-                                    caption: partCaption
+                                    fileName: partName
                                 }, { quoted: msg });
                                 await delay(2000);
                             }
@@ -1124,17 +1113,10 @@ async function startBot() {
                                 const partPath = parts[i];
                                 const partLabel = parts.length > 1 ? ` (Part ${i + 1}/${parts.length})` : '';
 
-                                let docCaption = `🔞 *${cleanTitle}* [${targetItem.quality || '1080p'}]${partLabel}`;
-                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                                if (!isFooterOff) {
-                                    docCaption += `\n\n${config.customFooter}`;
-                                }
-
                                 await sock.sendMessage(from, {
                                     document: { url: partPath },
                                     mimetype: 'video/mp4',
-                                    fileName: `${cleanTitle}${partLabel}.mp4`,
-                                    caption: docCaption
+                                    fileName: `${cleanTitle}${partLabel}.mp4`
                                 });
                             }
 
@@ -1255,19 +1237,11 @@ async function startBot() {
                                 else if (realExt === '.zip') correctMime = 'application/zip';
                                 else if (realExt === '.avi') correctMime = 'video/x-msvideo';
 
-                                // 100% clean document caption as requested by user
-                                let docCaption = `🎬 *${epName}*${partLabel}`;
-                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                                if (!isFooterOff && config.customFooter) {
-                                    docCaption += `\n\n${config.customFooter}`;
-                                }
-
                                 try {
                                     await sock.sendMessage(from, {
                                         document: { url: partPath },
                                         mimetype: correctMime,
-                                        fileName: `${epName}${partLabel}${realExt}`,
-                                        caption: docCaption
+                                        fileName: `${epName}${partLabel}${realExt}`
                                     }, { quoted: msg });
                                     console.log(`✅ [MEDIA DELIVERED]: ${epName}${partLabel}${realExt}`);
                                 } catch (sendErr) {
@@ -2022,13 +1996,9 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     }
 
                     if (dlResult.isLinkOnly) {
-                        const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
                         let movieMsg = `🎬 *${dlResult.fileName}*\n📦 *Size:* ${dlResult.sizeFormatted}\n\n⚡ *High-Speed Direct Download:*\n${dlResult.downloadUrl}`;
                         if (dlResult.sizeBytes > 2000 * 1024 * 1024) {
                             movieMsg += `\n\n💡 _Note: Ye file WhatsApp limit (2 GB) se bari hai (${dlResult.sizeFormatted}), is liye direct high-speed link diya gaya hai (1 click me download ho jayegi)!_`;
-                        }
-                        if (!isFooterOff && config.customFooter) {
-                            movieMsg += `\n\n${config.customFooter}`;
                         }
                         await sock.sendMessage(from, { text: movieMsg }, { quoted: msg });
                     } else if (dlResult.filePath || (dlResult.parts && dlResult.parts.length > 0)) {
@@ -2053,17 +2023,10 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                                 const currentPart = fileParts[pIdx];
                                 const partName = path.basename(currentPart);
 
-                                let partCaption = `🎬 *${path.parse(partName).name}*`;
-                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                                if (!isFooterOff && config.customFooter) {
-                                    partCaption += `\n\n${config.customFooter}`;
-                                }
-
                                 await sock.sendMessage(from, {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
-                                    fileName: partName,
-                                    caption: partCaption
+                                    fileName: partName
                                 }, { quoted: msg });
                                 console.log(`✅ [DIRECT MOVIE DELIVERED]: ${partName} (${pIdx + 1}/${fileParts.length})`);
                                 await delay(2000);
@@ -2721,17 +2684,10 @@ ${streamInfo.streamUrl}
                                 const currentPart = fileParts[pIdx];
                                 const partName = path.basename(currentPart);
 
-                                let partCaption = `🎬 *${path.parse(partName).name}*`;
-                                const isFooterOff = !config.customFooter || ['off', 'none', 'clean', 'false', '0'].includes(String(config.customFooter).trim().toLowerCase());
-                                if (!isFooterOff && config.customFooter) {
-                                    partCaption += `\n\n${config.customFooter}`;
-                                }
-
                                 await sock.sendMessage(from, {
                                     document: { url: currentPart },
                                     mimetype: dlResult.mimetype || 'video/x-matroska',
-                                    fileName: partName,
-                                    caption: partCaption
+                                    fileName: partName
                                 }, { quoted: msg });
                                 await delay(2000);
                             }
