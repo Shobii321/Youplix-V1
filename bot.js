@@ -8,7 +8,7 @@ process.on('uncaughtException', (err) => {
     console.error('⚠️ [CRASH GUARD - UNCAUGHT EXCEPTION]:', err?.message || err);
 });
 
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, delay, generateForwardMessageContent, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, delay, generateForwardMessageContent, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
@@ -583,10 +583,22 @@ async function startBot() {
 
     let waVersion;
     try {
-        const latest = await fetchLatestBaileysVersion();
-        waVersion = latest?.version;
-    } catch (vErr) {
-        logger.warn(`⚠️ [${botEnv.botName}] Could not fetch latest WA Web version, using bundled default: ${vErr.message}`);
+        const waLatest = await fetchLatestWaWebVersion({});
+        if (waLatest?.version) {
+            waVersion = waLatest.version;
+            logger.info(`🌐 [${botEnv.botName}] Using live WA Web version: ${waVersion.join('.')}`);
+        }
+    } catch (waErr) {
+        logger.warn(`⚠️ [${botEnv.botName}] Live WA Web version fetch failed: ${waErr.message}`);
+    }
+    if (!waVersion) {
+        try {
+            const latest = await fetchLatestBaileysVersion();
+            waVersion = latest?.version;
+            if (waVersion) logger.info(`🌐 [${botEnv.botName}] Using Baileys fallback version: ${waVersion.join('.')}`);
+        } catch (vErr) {
+            logger.warn(`⚠️ [${botEnv.botName}] Could not fetch latest WA Web version, using bundled default: ${vErr.message}`);
+        }
     }
 
     const sock = makeWASocket({
