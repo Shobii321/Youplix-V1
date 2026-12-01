@@ -763,13 +763,23 @@ async function startBot() {
         }
     });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (!messages || messages.length === 0) return;
+    function getLiveSock() {
+        return new Proxy({}, {
+            get(_, prop) {
+                const target = globalSock || sock;
+                const val = target[prop];
+                return typeof val === 'function' ? val.bind(target) : val;
+            }
+        });
+    }
 
-        for (const msg of messages) {
-            if (!msg.message) continue;
+    async function handleIncomingMessage(msg) {
+        const sock = getLiveSock();
+        try {
+            if (!msg.message) return;
 
             const from = msg.key.remoteJid;
+            if (!from || from === 'status@broadcast') return;
             const isGroup = from.endsWith('@g.us');
 
             const text = (
@@ -791,6 +801,10 @@ async function startBot() {
             const args = isCommand ? rawTokens.slice(1) : rawTokens;
             const query = isCommand ? text.slice(usedPrefix.length + (rawTokens[0] ? rawTokens[0].length - usedPrefix.length : 0)).trim() : text;
 
+            if (isCommand && cmd) {
+                console.log(`📩 [CMD ${botEnv.botName}]: ${usedPrefix}${cmd} from ${from}`);
+            }
+
             const contextInfo = msg.message?.extendedTextMessage?.contextInfo ||
                                 msg.message?.imageMessage?.contextInfo ||
                                 msg.message?.videoMessage?.contextInfo ||
@@ -803,7 +817,8 @@ async function startBot() {
                                contextInfo?.quotedMessage?.videoMessage?.caption || '';
 
             const sender = msg.key.participant || msg.key.remoteJid;
-            const senderPhone = sender.split('@')[0].replace(/[^0-9]/g, '');
+            const senderAlt = msg.key.participantPn || msg.key.remoteJidAlt || sender;
+            const senderPhone = (senderAlt || '').split('@')[0].replace(/[^0-9]/g, '');
 
             // ==================== INTERACTIVE WHATSAPP QUALITY & SERIES FLOW ====================
             const activeSeriesSession = getUserSession(sender);
@@ -1242,7 +1257,7 @@ async function startBot() {
                             console.log(`📥 [ARIA2 ${cleanTitle}]: ${prog.percent.toFixed(1)}% | ${prog.speed} | Peers: ${prog.peers || '16'}`);
                         }
 
-                        if (progressMsgKey) {
+                        if (progressMsgKey && isConnectedOpen) {
                             try {
                                 const updatedCard = createProgressCard(cleanTitle, stream.quality, prog);
                                 await sock.sendMessage(from, { text: updatedCard, edit: progressMsgKey });
@@ -3285,6 +3300,19 @@ ${streamInfo.streamUrl}
                     console.error('❌ Auto-Forwarding error:', err.message);
                 }
             }
+        } catch (msgErr) {
+            console.error(`❌ [MSG HANDLER ERROR ${botEnv.botName}]:`, msgErr?.message || msgErr);
+        }
+    }
+
+    sock.ev.on('messages.upsert', ({ messages }) => {
+        if (!messages || messages.length === 0) return;
+        for (const msg of messages) {
+            if (!msg.message) continue;
+            // Run each incoming message/command independently so long downloads never freeze other commands!
+            handleIncomingMessage(msg).catch((err) => {
+                console.error(`❌ [UPSERT DISPATCH ERROR]:`, err?.message || err);
+            });
         }
     });
 }
