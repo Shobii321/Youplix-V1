@@ -8,7 +8,7 @@ process.on('uncaughtException', (err) => {
     console.error('⚠️ [CRASH GUARD - UNCAUGHT EXCEPTION]:', err?.message || err);
 });
 
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, delay, generateForwardMessageContent } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, delay, generateForwardMessageContent, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
@@ -545,8 +545,31 @@ function parseQuotedArgs(text) {
 }
 
 let welcomeMessageSentOnce = false;
+let reconnectTimer = null;
+let vipCheckInterval = null;
+let activeSock = null;
+
+function scheduleReconnect(delayMs = 3000) {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+    }
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startBot();
+    }, delayMs);
+}
 
 async function startBot() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    if (activeSock) {
+        try { activeSock.ev.removeAllListeners(); } catch (e) {}
+        try { activeSock.end(); } catch (e) {}
+        activeSock = null;
+    }
+
     await restoreSessionFromId();
 
     // Isolated WhatsApp Session Auth
@@ -558,7 +581,16 @@ async function startBot() {
     }
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
+    let waVersion;
+    try {
+        const latest = await fetchLatestBaileysVersion();
+        waVersion = latest?.version;
+    } catch (vErr) {
+        logger.warn(`⚠️ [${botEnv.botName}] Could not fetch latest WA Web version, using bundled default: ${vErr.message}`);
+    }
+
     const sock = makeWASocket({
+        ...(waVersion ? { version: waVersion } : {}),
         logger: pino({ level: 'silent' }),
         auth: state,
         browser: Browsers.ubuntu('Chrome'),
@@ -572,6 +604,7 @@ async function startBot() {
         fireInitQueries: true
     });
 
+    activeSock = sock;
     globalSock = sock;
     sock.ev.on('creds.update', saveCreds);
 
@@ -618,6 +651,8 @@ async function startBot() {
                         console.log('=============================================\n');
                     } catch (pErr) {
                         console.error(`[${botEnv.botName}] Pairing code generation error:`, pErr.message);
+                        console.log(`📌 [${botEnv.botName}] Fallback QR CODE:`);
+                        qrcode.generate(qr, { small: true });
                     }
                 }, 4500);
             } else if (!pairingPhone) {
@@ -635,17 +670,25 @@ async function startBot() {
 
         if (connection === 'close') {
             isConnectedOpen = false;
-            const statusCode = (lastDisconnect?.error)?.output?.statusCode;
-            const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+            const errObj = lastDisconnect?.error;
+            const statusCode = errObj?.output?.statusCode;
+            const errMsg = errObj?.message || 'Unknown reason';
+            const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+            const isBadSession = statusCode === DisconnectReason.multideviceMismatch || statusCode === 411;
 
-            if (!isLoggedOut) {
-                logger.info(`🔄 [AUTO-RECONNECT ${botEnv.botName}]: Reconnecting to WhatsApp in 3 seconds...`);
-                setTimeout(() => startBot(), 3000);
-            } else {
-                logger.warn(`❌ [LOGGED OUT ${botEnv.botName}]: WhatsApp logged out. Clearing isolated session folder: ${authDir}`);
+            if (isLoggedOut || isBadSession) {
+                logger.warn(`❌ [SESSION RESET ${botEnv.botName}]: Status ${statusCode} (${errMsg}). Clearing session folder & restarting fresh pairing/QR...`);
                 try {
                     fs.rmSync(authDir, { recursive: true, force: true });
+                    fs.mkdirSync(authDir, { recursive: true });
                 } catch (e) {}
+                scheduleReconnect(3000);
+            } else if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
+                logger.warn(`⚠️ [CONFLICT ${botEnv.botName}]: Connection replaced by another active session (440). Retrying in 15 seconds...`);
+                scheduleReconnect(15000);
+            } else {
+                logger.info(`🔄 [AUTO-RECONNECT ${botEnv.botName}]: Disconnected (code=${statusCode || 'N/A'}, reason=${errMsg}). Reconnecting in 3 seconds...`);
+                scheduleReconnect(3000);
             }
         } else if (connection === 'open') {
             isConnectedOpen = true;
@@ -670,7 +713,8 @@ async function startBot() {
             await refreshGroupCache(sock);
             checkVipExpirations(sock, ownerJid);
 
-            setInterval(() => {
+            if (vipCheckInterval) clearInterval(vipCheckInterval);
+            vipCheckInterval = setInterval(() => {
                 checkVipExpirations(sock, ownerJid);
             }, 30 * 60 * 1000);
 
@@ -711,7 +755,7 @@ async function startBot() {
         if (!messages || messages.length === 0) return;
 
         for (const msg of messages) {
-            if (!msg.message) return;
+            if (!msg.message) continue;
 
             const from = msg.key.remoteJid;
             const isGroup = from.endsWith('@g.us');
