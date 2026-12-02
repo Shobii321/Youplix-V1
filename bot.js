@@ -256,13 +256,18 @@ function startCloudflareTunnel(port) {
         cf.stdout.on('data', handleOutput);
         cf.stderr.on('data', handleOutput);
 
+        let cfMissing = false;
         cf.on('close', () => {
             cloudflareUrl = null;
             if (activeStreamUrl === cloudflareUrl) activeStreamUrl = null;
-            setTimeout(() => startCloudflareTunnel(port), 4000);
+            if (!cfMissing) {
+                setTimeout(() => startCloudflareTunnel(port), 15000);
+            }
         });
 
-        cf.on('error', () => {});
+        cf.on('error', (err) => {
+            if (err && err.code === 'ENOENT') cfMissing = true;
+        });
     } catch (e) {}
 }
 startTunnelEngine(PORT);
@@ -549,6 +554,64 @@ let reconnectTimer = null;
 let vipCheckInterval = null;
 let activeSock = null;
 
+// In-memory retry counter cache for Baileys Signal decryption retries (prevents PreKey/MAC session corruption)
+function createRetryCounterCache(maxEntries = 1000) {
+    const store = new Map();
+    return {
+        get(key) {
+            return store.get(key);
+        },
+        set(key, value) {
+            if (store.size >= maxEntries) {
+                const oldestKey = store.keys().next().value;
+                if (oldestKey !== undefined) store.delete(oldestKey);
+            }
+            store.set(key, value);
+        },
+        del(key) {
+            store.delete(key);
+        }
+    };
+}
+const msgRetryCounterCache = createRetryCounterCache();
+
+// Shared throttled WhatsApp progress card updater (edits at most once per 12s to prevent WA rate-limit unlinks)
+function createThrottledProgressEditor(sock, from, getMsgKey, title, quality = null, opts = {}) {
+    let lastEditMs = 0;
+    let lastLoggedPercent = -1;
+    let lastSentText = '';
+    return async (prog) => {
+        if (opts.logAria2 && typeof prog?.percent === 'number') {
+            const pctFloor = Math.floor(prog.percent);
+            if (pctFloor !== lastLoggedPercent) {
+                lastLoggedPercent = pctFloor;
+                console.log(`📥 [ARIA2 ${title}]: ${prog.percent.toFixed(1)}% | ${prog.speed} | Peers: ${prog.peers || '16'}`);
+            }
+        }
+        const key = typeof getMsgKey === 'function' ? getMsgKey() : getMsgKey;
+        const now = Date.now();
+        if (!key || !isConnectedOpen || now - lastEditMs < 12000) return;
+
+        const cardText = quality ? createProgressCard(title, quality, prog) : createProgressCard(title, prog);
+        if (cardText === lastSentText) return;
+
+        lastEditMs = now;
+        lastSentText = cardText;
+        try {
+            await sock.sendMessage(from, { text: cardText, edit: key });
+        } catch (editErr) {
+            console.error('[PROGRESS EDIT WARN]:', editErr.message);
+        }
+    };
+}
+
+// Per-instance serialized forwarding queue with human-like pacing (prevents burst spam unlinks)
+let forwardQueueChain = Promise.resolve();
+function enqueueForward(taskFn) {
+    forwardQueueChain = forwardQueueChain.then(taskFn).catch(() => {});
+    return forwardQueueChain;
+}
+
 function scheduleReconnect(delayMs = 3000) {
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -606,9 +669,11 @@ async function startBot() {
         logger: pino({ level: 'silent' }),
         auth: state,
         browser: Browsers.ubuntu('Chrome'),
+        msgRetryCounterCache,
+        markOnlineOnConnect: false,
         syncFullHistory: false,
-        generateHighQualityLinkPreview: true,
-        keepAliveIntervalMs: 25000,
+        generateHighQualityLinkPreview: false,
+        keepAliveIntervalMs: 30000,
         connectTimeoutMs: 120000,
         defaultQueryTimeoutMs: 120000,
         mediaUploadTimeoutMs: 1200000, // 20 minutes for massive 1GB - 2GB document uploads!
@@ -731,8 +796,10 @@ async function startBot() {
             }, 30 * 60 * 1000);
 
             try {
-                if (!welcomeMessageSentOnce) {
+                if (!welcomeMessageSentOnce && !config.welcomeSent) {
                     welcomeMessageSentOnce = true;
+                    config.welcomeSent = true;
+                    saveConfig();
                     const welcomeText = 
 `👑 *YOUPLIX WHATSAPP BOT CONNECTED!* 👑
 
@@ -1057,17 +1124,7 @@ async function startBot() {
                         progressMsgKey = p?.key;
                     }
 
-                    let lastProgressEdit = 0;
-                    const onProgress = async (prog) => {
-                        const now = Date.now();
-                        if (now - lastProgressEdit >= 3500 && progressMsgKey) {
-                            lastProgressEdit = now;
-                            try {
-                                const cardText = createProgressCard(movieName, prog);
-                                await sock.sendMessage(from, { text: cardText, edit: progressMsgKey });
-                            } catch (e) {}
-                        }
-                    };
+                    const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, movieName);
 
                     const dlResult = await downloadMovieWebFile(movieName, siteParam, onProgress);
 
@@ -1159,14 +1216,7 @@ async function startBot() {
                     }
 
                     try {
-                        const onProgress = async (prog) => {
-                            if (progressMsgKey) {
-                                try {
-                                    const updatedCard = createProgressCard(cleanTitle, targetItem.quality || '1080p', prog);
-                                    await sock.sendMessage(from, { text: updatedCard, edit: progressMsgKey });
-                                } catch (editErr) {}
-                            }
-                        };
+                        const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, cleanTitle, targetItem.quality || '1080p');
 
                         const result = await downloadAdultVideo(targetItem.url, jobDir, onProgress);
                         if (result?.filePath && fs.existsSync(result.filePath) && fs.statSync(result.filePath).size >= 500 * 1024) {
@@ -1250,22 +1300,7 @@ async function startBot() {
                 }
 
                 try {
-                    let lastLoggedPercent = -1;
-                    const onProgress = async (prog) => {
-                        if (Math.floor(prog.percent) !== lastLoggedPercent) {
-                            lastLoggedPercent = Math.floor(prog.percent);
-                            console.log(`📥 [ARIA2 ${cleanTitle}]: ${prog.percent.toFixed(1)}% | ${prog.speed} | Peers: ${prog.peers || '16'}`);
-                        }
-
-                        if (progressMsgKey && isConnectedOpen) {
-                            try {
-                                const updatedCard = createProgressCard(cleanTitle, stream.quality, prog);
-                                await sock.sendMessage(from, { text: updatedCard, edit: progressMsgKey });
-                            } catch (editErr) {
-                                console.error('[PROGRESS EDIT WARN]:', editErr.message);
-                            }
-                        }
-                    };
+                    const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, cleanTitle, stream.quality, { logAria2: true });
 
                     const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
 
@@ -2045,18 +2080,7 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
 
                     const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching & Fetching:* "${query}"\n⏳ _Please wait 10-20 seconds..._` }, { quoted: msg });
                     const progressMsgKey = statusMsg?.key;
-                    let lastProgressEdit = 0;
-
-                    const onProgress = async (prog) => {
-                        const now = Date.now();
-                        if (now - lastProgressEdit >= 3500 && progressMsgKey) {
-                            lastProgressEdit = now;
-                            try {
-                                const cardText = createProgressCard(query, prog);
-                                await sock.sendMessage(from, { text: cardText, edit: progressMsgKey });
-                            } catch (e) {}
-                        }
-                    };
+                    const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, query);
 
                     const siteParam = (cmd !== 'dlmovie' && cmd !== 'webdl') ? cmd : null;
                     const dlResult = await downloadMovieWebFile(query, siteParam, onProgress);
@@ -2645,18 +2669,7 @@ ${streamInfo.streamUrl}
                     const searchCategory = isSeries ? 'Series Hub' : 'Cinema Engine';
                     const statusMsg = await sock.sendMessage(from, { text: `🔍 *Searching ${searchCategory} for "${cleanQuery}"${hasExplicitSeasonOrEp ? ` (S${season} E${episode})` : ''}...*\n⏳ _Please wait..._` }, { quoted: msg });
                     let progressMsgKey = statusMsg?.key;
-                    let lastProgressEdit = 0;
-
-                    const onProgress = async (prog) => {
-                        const now = Date.now();
-                        if (now - lastProgressEdit >= 3500 && progressMsgKey) {
-                            lastProgressEdit = now;
-                            try {
-                                const cardText = createProgressCard(cleanQuery, prog);
-                                await sock.sendMessage(from, { text: cardText, edit: progressMsgKey });
-                            } catch (e) {}
-                        }
-                    };
+                    const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, cleanQuery);
 
                     const metaRes = await searchCinemeta(cleanQuery, preferredType);
 
@@ -2834,14 +2847,7 @@ ${streamInfo.streamUrl}
                         let progressMsg = await sock.sendMessage(from, { text: `⚡ *Starting 16-Thread Fast Video Download...*` }, { quoted: msg });
 
                         try {
-                            const onProgress = async (prog) => {
-                                if (progressMsg?.key) {
-                                    try {
-                                        const cardText = createProgressCard('Adult Video', 'Direct Stream', prog);
-                                        await sock.sendMessage(from, { text: cardText, edit: progressMsg.key });
-                                    } catch (e) {}
-                                }
-                            };
+                            const onProgress = createThrottledProgressEditor(sock, from, () => progressMsg?.key, 'Adult Video', 'Direct Stream');
 
                             const dlResult = await downloadAdultVideo(query, jobDir, onProgress);
                             if (dlResult?.filePath && fs.existsSync(dlResult.filePath) && fs.statSync(dlResult.filePath).size >= 500 * 1024) {
@@ -2918,14 +2924,7 @@ ${streamInfo.streamUrl}
                     let progressMsg = await sock.sendMessage(from, { text: `⏳ *Connecting Aria2c with 16 connections...*` }, { quoted: msg });
 
                     try {
-                        const onProgress = async (prog) => {
-                            if (progressMsg?.key) {
-                                try {
-                                    const cardText = createProgressCard(cleanTitle, 'High Quality', prog);
-                                    await sock.sendMessage(from, { text: cardText, edit: progressMsg.key });
-                                } catch (e) {}
-                            }
-                        };
+                        const onProgress = createThrottledProgressEditor(sock, from, () => progressMsg?.key, cleanTitle, 'High Quality');
 
                         const dlResult = await downloadWithAria2(streamUrl, jobDir, onProgress);
                         if (dlResult?.filePath && fs.existsSync(dlResult.filePath)) {
@@ -3279,26 +3278,31 @@ ${streamInfo.streamUrl}
             }
 
             if (matchedTargets.size > 0) {
-                try {
-                    const groupName = groupCache[from]?.subject || 'Source Group';
-                    console.log(`⚡ [AUTO-FORWARD TRIGGERED] Post in "${groupName}" (${from}) -> ${matchedTargets.size} target(s)`);
+                const targetList = Array.from(matchedTargets);
+                enqueueForward(async () => {
+                    try {
+                        const groupName = groupCache[from]?.subject || 'Source Group';
+                        console.log(`⚡ [AUTO-FORWARD TRIGGERED] Post in "${groupName}" (${from}) -> ${targetList.length} target(s)`);
 
-                    for (const targetJid of matchedTargets) {
-                        try {
-                            const sendRes = await forwardWithoutDownload(sock, msg, targetJid, config.customFooter, false, config.blockedList);
-                            if (sendRes?.key?.id) {
-                                forwardedMessageIds.add(sendRes.key.id);
-                                setTimeout(() => forwardedMessageIds.delete(sendRes.key.id), 120000);
+                        for (const targetJid of targetList) {
+                            try {
+                                const sendRes = await forwardWithoutDownload(sock, msg, targetJid, config.customFooter, false, config.blockedList);
+                                if (sendRes?.key?.id) {
+                                    forwardedMessageIds.add(sendRes.key.id);
+                                    setTimeout(() => forwardedMessageIds.delete(sendRes.key.id), 120000);
+                                }
+                                const tgtName = groupCache[targetJid]?.subject || 'Target';
+                                console.log(`✅ [SUCCESS] Forwarded to "${tgtName}" (${targetJid})`);
+                            } catch (forwardErr) {
+                                console.error(`❌ Forward error to ${targetJid}:`, forwardErr.message);
                             }
-                            const tgtName = groupCache[targetJid]?.subject || 'Target';
-                            console.log(`✅ [SUCCESS] Forwarded to "${tgtName}" (${targetJid})`);
-                        } catch (forwardErr) {
-                            console.error(`❌ Forward error to ${targetJid}:`, forwardErr.message);
+                            // Anti-spam pacing delay between forwards to keep WhatsApp sessions safe from 401 unlink
+                            await delay(1500);
                         }
+                    } catch (err) {
+                        console.error('❌ Auto-Forwarding error:', err.message);
                     }
-                } catch (err) {
-                    console.error('❌ Auto-Forwarding error:', err.message);
-                }
+                });
             }
         } catch (msgErr) {
             console.error(`❌ [MSG HANDLER ERROR ${botEnv.botName}]:`, msgErr?.message || msgErr);
