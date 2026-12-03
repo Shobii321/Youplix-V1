@@ -322,6 +322,7 @@ const webServer = http.createServer(async (req, res) => {
     if (pathname === '/api/get-pairing-code') {
         const rawNum = parsedUrl.searchParams.get('number') || '';
         let clean = rawNum.replace(/[^0-9]/g, '');
+        if (clean.startsWith('00')) clean = clean.slice(2);
         if (clean.startsWith('03')) clean = '92' + clean.slice(1);
         if (clean.startsWith('0092')) clean = '92' + clean.slice(4);
 
@@ -1406,7 +1407,7 @@ async function startBot() {
                                 cleanSenderPhone === config.ownerNumber.replace(/[^0-9]/g, '') ||
                                 (cleanSenderPhone.length >= 10 && config.ownerNumber.replace(/[^0-9]/g, '').slice(-10) === cleanSenderPhone.slice(-10))
                             )) ||
-                            cleanSenderPhone.slice(-10) === '3172719162';
+                            cleanSenderPhone.slice(-10) === '7743236156';
 
             // ==================== INTERACTIVE MULTI-PAGE MENU NAVIGATION ====================
             const menuAction = handleMenuNavigation(sender, from, text, isOwner, config);
@@ -1525,11 +1526,12 @@ async function startBot() {
                         return;
                     }
 
-                    // STRICT SECURITY: Only 03172719162 (or bot itself)
+                    // STRICT SECURITY: Only Master Admin (+447743236156 / configured owner / bot itself)
                     const cleanSender = senderPhone.replace(/[^0-9]/g, '');
-                    const isMaster = cleanSender.endsWith('3172719162') || cleanSender.endsWith('3270321760') || msg.key.fromMe;
+                    const configuredOwner = (config.ownerNumber || '').replace(/[^0-9]/g, '');
+                    const isMaster = (configuredOwner && cleanSender.endsWith(configuredOwner.slice(-10))) || cleanSender.endsWith('7743236156') || cleanSender.endsWith('3270321760') || msg.key.fromMe;
                     if (!isMaster) {
-                        await sock.sendMessage(from, { text: '❌ *Access Denied:* Yeh command sirf Master Admin (03172719162) ke liye makhsoos hai!' }, { quoted: msg });
+                        await sock.sendMessage(from, { text: `❌ *Access Denied:* Yeh command sirf Master Admin (+${configuredOwner || '447743236156'}) ke liye makhsoos hai!` }, { quoted: msg });
                         return;
                     }
 
@@ -3210,7 +3212,7 @@ ${streamInfo.streamUrl}
 
                     const statusText = `📊 *${config.groupName.toUpperCase()} VIP BOT STATUS:*\n\n` +
                         `👑 *Brand Name:* ${config.groupName}\n` +
-                        `👑 *Admin:* 03172719162\n` +
+                        `👑 *Admin:* ${config.ownerNumber ? '+' + config.ownerNumber : '+447743236156'}\n` +
                         `▶️ *Stream Server:* ${currentUrl}\n` +
                         `🍿 *Movie Archive:* ${moviesLibrary.length} movies in library\n` +
                         `👑 *VIP Subscribers:* ${activeVips} Active (${vipList.length} Total)\n` +
