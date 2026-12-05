@@ -40,7 +40,7 @@ const {
     MENU_CONFIG
 } = require('./lib/menu');
 const { searchAdultVideos, searchAdultAndVega } = require('./lib/movie_scrapers');
-const { askGemini } = require('./lib/ai');
+const { askGemini, identifyPoster } = require('./lib/ai');
 const { downloadMedia, downloadYouTube, downloadMovieWebFile, formatBytes } = require('./lib/downloader');
 const { formatJid, forwardWithoutDownload } = require('./lib/forwarder');
 const { isSpamOnly, containsBlockedContent, cleanCaption, POSTER_FOOTER } = require('./lib/cleaner');
@@ -2941,6 +2941,47 @@ ${streamInfo.streamUrl}
                         await sock.sendMessage(from, { text: `❌ Aria2c Download Error: ${err.message}` }, { quoted: msg });
                     } finally {
                         cleanupJobDir(jobDir);
+                    }
+                    return;
+                }
+
+                if (cmd === 'scan') {
+                    const quoted = contextInfo?.quotedMessage;
+                    const image = quoted?.imageMessage;
+                    const maxBytes = 5 * 1024 * 1024;
+                    if (!image || !['image/jpeg', 'image/png', 'image/webp'].includes(image.mimetype) ||
+                        !Number(image.fileLength) || Number(image.fileLength) > maxBytes) {
+                        await sock.sendMessage(from, { text: 'Reply to a movie or series poster (JPEG, PNG or WebP, up to 5 MB) with ' + prefix + 'scan.' }, { quoted: msg });
+                        return;
+                    }
+                    if (!config.geminiApiKey) {
+                        await sock.sendMessage(from, { text: 'Poster scan requires the bot’s Gemini API key.' }, { quoted: msg });
+                        return;
+                    }
+                    try {
+                        const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+                        const stream = await downloadContentFromMessage(image, 'image');
+                        const chunks = [];
+                        let bytes = 0;
+                        for await (const chunk of stream) {
+                            bytes += chunk.length;
+                            if (bytes > maxBytes) throw new Error('Poster exceeds size limit');
+                            chunks.push(chunk);
+                        }
+                        const result = await identifyPoster(Buffer.concat(chunks), image.mimetype, config.geminiApiKey);
+                        const title = typeof result.title === 'string'
+                            ? result.title.replace(/\s+/g, ' ').trim().slice(0, 160)
+                            : '';
+                        const year = /^\d{4}$/.test(result.year) ? String(result.year) : '';
+                        const type = result.type === 'series' ? 'series' : 'movie';
+                        const search = prefix + type + ' ' + title + (type === 'movie' && year ? ' ' + year : '');
+                        const reply = title
+                            ? 'Possible match: ' + title + (year ? ' (' + year + ')' : '') +
+                              '\nIf correct, send this to find sources:\n' + search
+                            : 'Poster ka title identify nahi hua. Clear poster ya title bhejein.';
+                        await sock.sendMessage(from, { text: reply }, { quoted: msg });
+                    } catch {
+                        await sock.sendMessage(from, { text: 'Poster scan failed. Try a clear poster again.' }, { quoted: msg });
                     }
                     return;
                 }
