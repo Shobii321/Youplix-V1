@@ -923,6 +923,7 @@ async function startBot() {
                         saveUserSession(sender, {
                             type: 'movie',
                             metadata: activeSeriesSession.metadata,
+                            isSeries: true,
                             streams: streamRes.streams,
                             title: `${activeSeriesSession.metadata.title}_Full_Series`,
                             menuMsgKey: qKey
@@ -1055,6 +1056,7 @@ async function startBot() {
                         saveUserSession(sender, {
                             type: 'movie',
                             metadata: activeSeriesSession.metadata,
+                            isSeries: true,
                             streams: sortedStreams,
                             title: `${activeSeriesSession.metadata.title}_Season_${activeSeriesSession.season}`,
                             menuMsgKey: qKey
@@ -1091,6 +1093,7 @@ async function startBot() {
                         saveUserSession(sender, {
                             type: 'movie',
                             metadata: activeSeriesSession.metadata,
+                            isSeries: true,
                             streams: streamRes.streams,
                             title: `${activeSeriesSession.metadata.title}_S${activeSeriesSession.season}E${chosenEpNum}`,
                             menuMsgKey: qKey
@@ -1303,7 +1306,11 @@ async function startBot() {
                 try {
                     const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, cleanTitle, stream.quality, { logAria2: true });
 
-                    const result = await downloadWithAria2(stream.downloadUrl, jobDir, onProgress);
+                    const isSeriesTorrent = session.isSeries === true || session.type === 'series_flow' ||
+                        ['series', 'tv'].includes(session.metadata?.type);
+                    const result = await downloadWithAria2(
+                        stream.downloadUrl, jobDir, onProgress, isSeriesTorrent ? 'series' : 'movie'
+                    );
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
                         // Check if multiple episodes were extracted (e.g. from season .zip or multi-file season pack)
@@ -2725,6 +2732,7 @@ ${streamInfo.streamUrl}
 
                             saveUserSession(sender, {
                                 metadata: metaRes,
+                                isSeries,
                                 streams: streamRes.streams,
                                 title: isSeries ? `${metaRes.title} S0${season}E0${episode}` : metaRes.title,
                                 menuMsgKey: menuKey
