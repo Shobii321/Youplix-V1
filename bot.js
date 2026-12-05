@@ -41,7 +41,7 @@ const {
 } = require('./lib/menu');
 const { searchAdultVideos, searchAdultAndVega } = require('./lib/movie_scrapers');
 const { askGemini, identifyPoster } = require('./lib/ai');
-const { downloadMedia, downloadYouTube, downloadMovieWebFile, formatBytes } = require('./lib/downloader');
+const { downloadMedia, downloadYouTube, downloadMovieWebFile, search1337x, formatBytes } = require('./lib/downloader');
 const { formatJid, forwardWithoutDownload } = require('./lib/forwarder');
 const { isSpamOnly, containsBlockedContent, cleanCaption, POSTER_FOOTER } = require('./lib/cleaner');
 const { registerStream, handleStreamHttp } = require('./lib/streamer');
@@ -593,7 +593,7 @@ function createThrottledProgressEditor(sock, from, getMsgKey, title, quality = n
         const now = Date.now();
         if (!key || !isConnectedOpen || now - lastEditMs < 12000) return;
 
-        const cardText = quality ? createProgressCard(title, quality, prog) : createProgressCard(title, prog);
+        const cardText = createProgressCard(title, quality || prog?.quality, prog);
         if (cardText === lastSentText) return;
 
         lastEditMs = now;
@@ -1130,7 +1130,7 @@ async function startBot() {
 
                     const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, movieName);
 
-                    const dlResult = await downloadMovieWebFile(movieName, siteParam, onProgress);
+                    const dlResult = await downloadMovieWebFile(chosenSource?.url || movieName, siteParam, onProgress);
 
                     if (!dlResult.success) {
                         await sock.sendMessage(from, { text: dlResult.message || `❌ "${movieName}" on ${chosenSource?.name || siteParam} nahi mili.` }, { quoted: msg });
@@ -2091,6 +2091,27 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     const progressMsgKey = statusMsg?.key;
                     const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, query);
 
+                    if (cmd === '1337x' && !/^https?:\/\//i.test(query)) {
+                        try {
+                            const sources = await search1337x(query);
+                            if (!sources.length) {
+                                await sock.sendMessage(from, { text: 'No matching 1337x release found.' }, { quoted: msg });
+                                return;
+                            }
+                            const choices = sources.map((source, index) =>
+                                `${index + 1}. ${source.name} | ${source.size || 'Size unknown'} | Seeders: ${source.seeders ?? 'unknown'}`
+                            );
+                            const menu = await sock.sendMessage(from, {
+                                text: choices.join('\n') + '\n\nReply with the release number to download.'
+                            }, { quoted: msg });
+                            saveUserSession(sender, {
+                                type: 'source_select', sources, movieName: query, menuMsgKey: menu?.key
+                            });
+                        } catch {
+                            await sock.sendMessage(from, { text: '1337x search could not be loaded.' }, { quoted: msg });
+                        }
+                        return;
+                    }
                     const siteParam = (cmd !== 'dlmovie' && cmd !== 'webdl') ? cmd : null;
                     const dlResult = await downloadMovieWebFile(query, siteParam, onProgress);
 
