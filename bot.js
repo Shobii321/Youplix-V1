@@ -2072,7 +2072,7 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     return;
                 }
 
-                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'vegamovis' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'filmyzilla' || cmd === 'filmyworld' || cmd === 'desicinemas' || cmd === 'desicinema' || cmd === 'filmyfly' || cmd === 'moviesdrive' || cmd === 'mp4movies' || cmd === 'mp4moviez' || cmd === 'netmirror' || cmd === 'zeefliz' || cmd === 'rogmovies' || cmd === 'gokuhd') {
+                if (cmd === 'dlmovie' || cmd === 'webdl' || cmd === 'vegamovies' || cmd === 'vegamovis' || cmd === 'ssrmovies' || cmd === '10starhd' || cmd === '10starthd' || cmd === '10star' || cmd === 'hdhub4u' || cmd === 'hdhub' || cmd === 'katmoviehd' || cmd === 'katmovie' || cmd === 'bolly4u' || cmd === 'filmyzilla' || cmd === 'filmyworld' || cmd === 'desicinemas' || cmd === 'desicinema' || cmd === 'filmyfly' || cmd === 'moviesdrive' || cmd === 'mp4movies' || cmd === 'mp4moviez' || cmd === 'netmirror' || cmd === 'zeefliz' || cmd === 'rogmovies' || cmd === 'gokuhd') {
                     if (!query) {
                         await sock.sendMessage(from, {
                             text: `🍿 *Usage:*\n• 10StarHD: \`${prefix}10starhd <movie name>\`\n• HDHub4u: \`${prefix}hdhub4u <movie name>\`\n• VegaMovies: \`${prefix}vegamovies <movie name>\`\n• KatMovieHD: \`${prefix}katmoviehd <movie name>\`\n• Bolly4u: \`${prefix}bolly4u <movie name>\`\n• FilmyZilla: \`${prefix}filmyzilla <movie name>\`\n• DesiCinemas: \`${prefix}desicinemas <movie name>\`\n• FilmyFly: \`${prefix}filmyfly <movie name>\`\n• MoviesDrive: \`${prefix}moviesdrive <movie name>\`\n• Universal Search: \`${prefix}dlmovie <movie name>\`\n\n*Example:* \`${prefix}hdhub4u pushpa\` ya \`${prefix}vegamovies mirzapur\``
@@ -2195,7 +2195,7 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                     return;
                 }
 
-                if (cmd === 'movies' || cmd === 'library' || cmd === 'listmovies') {
+                if ((cmd === 'movies' && !query) || cmd === 'library' || cmd === 'listmovies') {
                     if (moviesLibrary.length === 0) {
                         await sock.sendMessage(from, {
                             text: `📁 *Movie Library Khali Hai!*\n\nJab aap Source Group me movies/seasons forward karenge, bot unko automatically archive me save karta jayega taake aap \`${prefix}getmovie <name>\` se direct download kar sakein!`
@@ -2615,7 +2615,7 @@ ${streamInfo.streamUrl}
                 }
 
                 // ==================== STREAM A: MOVIE & SERIES ENGINE ====================
-                if (cmd === 'movie' || cmd === 'movies' || cmd === 'film' || cmd === 'series' || cmd === 'webseries' || cmd === 'anime' || cmd === 'bollywood') {
+                if (cmd === 'movie' || cmd === 'movies' || cmd === 'film' || cmd === 'series' || cmd === 'webseries' || cmd === 'tvshow' || cmd === 'anime' || cmd === 'bollywood') {
                     if (!query) {
                         await sock.sendMessage(from, {
                             text: `🍿 *YOUPLIX ALL-IN-ONE CINEMA & SERIES ENGINE:*\n\n` +
@@ -2630,7 +2630,7 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    const isSeries = (cmd === 'series' || cmd === 'webseries');
+                    const isSeries = ['series', 'webseries', 'tvshow', 'anime'].includes(cmd);
                     const isAnime = (cmd === 'anime');
                     const preferredType = (isSeries || isAnime) ? 'series' : 'movie';
 
