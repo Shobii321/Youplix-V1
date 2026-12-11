@@ -62,6 +62,10 @@ The bot features a cinema-inspired multi-page dashboard:
 - `/18+ <link/query>` — Adult video streaming & downloader.
 - _Aliases:_ `.film`, `.webdl`, `.vegamovies`, `.ssrmovies`, `.adult`, `.hot`.
 
+Movie and single-episode searches also check MediaFusion. Reply with a result number to download the selected release. The card prioritizes listings that report Hindi audio, groups duplicate torrent hashes, and displays a source label and reported seed count. Install FFmpeg on the bot host to let ffprobe check the resulting document's audio tags. Whole-season archive searches continue to use the existing flow.
+
+The default is MediaFusion's Midnight community instance. To use another P2P-enabled instance, set `MEDIAFUSION_MANIFEST_URL` to its HTTPS Stremio manifest URL in the bot environment. Set it to `off` to disable MediaFusion. If a provider is unavailable or has no eligible torrents, the remaining search still runs.
+
 ### 2. 🔀 Forwarding System
 - `.fwd` / `.frwd` — Forward replied message to default target group.
 - `.fwd source` — Forward replied message to configured source group.

@@ -17,6 +17,7 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 
 const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
+const { searchCinemaSources, documentAudioLabel } = require('./lib/cinema_sources');
 const { createDailyForwardArchive, decodePost } = require('./lib/daily_forward');
 const { downloadWithAria2, downloadAdultVideo, extractWithYtDlp, cleanupJobDir, splitLargeFile, findAllDownloadedVideos } = require('./lib/cinema_downloader');
 const { 
@@ -1076,8 +1077,8 @@ async function startBot() {
                     const chosenEpNum = parseInt(trimmedText, 10);
                     if (!isNaN(chosenEpNum) && chosenEpNum > 0) {
                         clearUserSession(sender);
-                        const waitMsg = await sock.sendMessage(from, { text: `🔍 *Finding 10 High-Speed Servers for Season ${activeSeriesSession.season} Episode ${chosenEpNum}...*` }, { quoted: msg });
-                        const streamRes = await fetchTorrentioStreams(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, chosenEpNum);
+                        const waitMsg = await sock.sendMessage(from, { text: `🔍 *Finding download sources for Season ${activeSeriesSession.season} Episode ${chosenEpNum}...*` }, { quoted: msg });
+                        const streamRes = await searchCinemaSources(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, chosenEpNum);
 
                         if (!streamRes.success || streamRes.streams.length === 0) {
                             await sock.sendMessage(from, { text: `❌ Season ${activeSeriesSession.season} Episode ${chosenEpNum} ke streams nahi mile. Kripya doosra episode select karein.` }, { quoted: msg });
@@ -1284,7 +1285,7 @@ async function startBot() {
                 }
 
                 // Regular Movie / Series Selection
-                const cleanTitle = (session.metadata?.title || session.title || 'Movie').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim();
+                const cleanTitle = (session.title || session.metadata?.title || 'Movie').replace(/[^a-zA-Z0-9.\-_ ]/g, '').trim();
                 const jobDir = path.join(botEnv.tempDir, `aria2_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
 
                 let progressMsgKey = session.menuMsgKey;
@@ -1317,12 +1318,12 @@ async function startBot() {
                     const isSeriesTorrent = session.isSeries === true || session.type === 'series_flow' ||
                         ['series', 'tv'].includes(session.metadata?.type);
                     const result = await downloadWithAria2(
-                        stream.downloadUrl, jobDir, onProgress, isSeriesTorrent ? 'series' : 'movie'
+                        stream.downloadUrl, jobDir, onProgress, isSeriesTorrent ? 'series' : 'movie', stream.fileIdx
                     );
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
                         // Check if multiple episodes were extracted (e.g. from season .zip or multi-file season pack)
-                        const allVideos = findAllDownloadedVideos(jobDir);
+                        const allVideos = result.selectedFile ? [] : findAllDownloadedVideos(jobDir);
                         const mediaList = allVideos.length > 0 ? allVideos : [{ path: result.filePath, name: `${cleanTitle}_${stream.quality}` }];
 
                         console.log(`📦 [DELIVERY PREP]: Found ${mediaList.length} media item(s) to upload for "${cleanTitle}".`);
@@ -1346,6 +1347,7 @@ async function startBot() {
                                 } catch (e) {}
                             }
 
+                            const audioCaption = stream.sourceName ? await documentAudioLabel(mediaItem.path) : '';
                             const parts = splitLargeFile(mediaItem.path, 1950 * 1024 * 1024);
 
                             for (let i = 0; i < parts.length; i++) {
@@ -1363,7 +1365,8 @@ async function startBot() {
                                     await sock.sendMessage(from, {
                                         document: { url: partPath },
                                         mimetype: correctMime,
-                                        fileName: `${epName}${partLabel}${realExt}`
+                                        fileName: `${epName}${partLabel}${realExt}`,
+                                        ...(audioCaption ? { caption: audioCaption } : {})
                                     }, { quoted: msg });
                                     console.log(`✅ [MEDIA DELIVERED]: ${epName}${partLabel}${realExt}`);
                                 } catch (sendErr) {
@@ -1386,6 +1389,10 @@ async function startBot() {
                     }
                 } catch (err) {
                     console.error('Torrent download error:', err.message);
+                    if (stream.fileIdx != null) {
+                        await sock.sendMessage(from, { text: `Selected episode download failed: ${err.message}` }, { quoted: msg });
+                        return;
+                    }
                     try {
                         if (progressMsgKey) {
                             await sock.sendMessage(from, {
@@ -2802,10 +2809,10 @@ ${streamInfo.streamUrl}
                         }
                     }
 
-                    // 2. Check Torrentio streams for Movies or specific Series episode
+                    // 2. Check download sources for movies or a specific series episode
                     if (metaRes.success && metaRes.imdbId) {
                         const type = isSeries ? 'series' : 'movie';
-                        const streamRes = await fetchTorrentioStreams(metaRes.imdbId, type, season, episode);
+                        const streamRes = await searchCinemaSources(metaRes.imdbId, type, season, episode);
 
                         if (streamRes.success && streamRes.streams && streamRes.streams.length > 0) {
                             const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
