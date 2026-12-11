@@ -66,6 +66,19 @@ Movie and single-episode searches also check MediaFusion. Reply with a result nu
 
 The default is MediaFusion's Midnight community instance. To use another P2P-enabled instance, set `MEDIAFUSION_MANIFEST_URL` to its HTTPS Stremio manifest URL in the bot environment. Set it to `off` to disable MediaFusion. If a provider is unavailable or has no eligible torrents, the remaining search still runs.
 
+#### Connect multiple torrent indexers through Prowlarr
+
+Set up Prowlarr on the VPS and enable the torrent indexers you want to search. Add these settings to the bot's private `.env` file:
+
+```dotenv
+PROWLARR_URL=http://127.0.0.1:9696
+PROWLARR_API_KEY=your_prowlarr_api_key
+# Optional: select specific Prowlarr indexers, up to 1000 IDs.
+# PROWLARR_INDEXER_IDS=2,7,15
+```
+
+Without an ID list, searches use the enabled torrent indexers in that Prowlarr instance. After restarting Youplix, run `.sources` in an owner private chat to see the configured indexer count. Search through `.movies <title>` or `.series <title> <season> <episode>`. Choose a numbered release as usual. The command shows up to 14 combined results and deduplicates reported hashes. Prowlarr accounts, permissions, and catalog coverage depend on the indexers configured on your VPS.
+
 ### 2. 🔀 Forwarding System
 - `.fwd` / `.frwd` — Forward replied message to default target group.
 - `.fwd source` — Forward replied message to configured source group.

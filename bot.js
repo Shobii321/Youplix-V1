@@ -18,6 +18,7 @@ const axios = require('axios');
 
 const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
 const { searchCinemaSources, documentAudioLabel } = require('./lib/cinema_sources');
+const { resolveProwlarrDownload, getProwlarrStatus } = require('./lib/prowlarr');
 const { createDailyForwardArchive, decodePost } = require('./lib/daily_forward');
 const { downloadWithAria2, downloadAdultVideo, extractWithYtDlp, cleanupJobDir, splitLargeFile, findAllDownloadedVideos } = require('./lib/cinema_downloader');
 const { 
@@ -1078,7 +1079,7 @@ async function startBot() {
                     if (!isNaN(chosenEpNum) && chosenEpNum > 0) {
                         clearUserSession(sender);
                         const waitMsg = await sock.sendMessage(from, { text: `🔍 *Finding download sources for Season ${activeSeriesSession.season} Episode ${chosenEpNum}...*` }, { quoted: msg });
-                        const streamRes = await searchCinemaSources(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, chosenEpNum);
+                        const streamRes = await searchCinemaSources(activeSeriesSession.metadata.imdbId, 'series', activeSeriesSession.season, chosenEpNum, activeSeriesSession.metadata);
 
                         if (!streamRes.success || streamRes.streams.length === 0) {
                             await sock.sendMessage(from, { text: `❌ Season ${activeSeriesSession.season} Episode ${chosenEpNum} ke streams nahi mile. Kripya doosra episode select karein.` }, { quoted: msg });
@@ -1317,9 +1318,9 @@ async function startBot() {
 
                     const isSeriesTorrent = session.isSeries === true || session.type === 'series_flow' ||
                         ['series', 'tv'].includes(session.metadata?.type);
-                    const result = await downloadWithAria2(
-                        stream.downloadUrl, jobDir, onProgress, isSeriesTorrent ? 'series' : 'movie', stream.fileIdx
-                    );
+                    const input = stream.prowlarrRelease ? await resolveProwlarrDownload(stream, jobDir) : stream.downloadUrl;
+                    const kind = isSeriesTorrent ? (stream.prowlarrRelease ? 'single-episode' : 'series') : 'movie';
+                    const result = await downloadWithAria2(input, jobDir, onProgress, kind, stream.fileIdx);
 
                     if (result?.filePath && fs.existsSync(result.filePath)) {
                         // Check if multiple episodes were extracted (e.g. from season .zip or multi-file season pack)
@@ -1389,8 +1390,9 @@ async function startBot() {
                     }
                 } catch (err) {
                     console.error('Torrent download error:', err.message);
-                    if (stream.fileIdx != null) {
-                        await sock.sendMessage(from, { text: `Selected episode download failed: ${err.message}` }, { quoted: msg });
+                    if (stream.fileIdx != null || stream.prowlarrRelease) {
+                        const reason = stream.prowlarrRelease && err.isAxiosError ? (err.code || 'Prowlarr request failed') : err.message;
+                        await sock.sendMessage(from, { text: `Selected release download failed: ${reason}` }, { quoted: msg });
                         return;
                     }
                     try {
@@ -1460,6 +1462,25 @@ async function startBot() {
                 ];
 
                 if (ownerOnlyCommands.includes(cmd) && !isOwner) {
+                    return;
+                }
+
+                if (cmd === 'sources') {
+                    const ownerPhone = String(config.ownerNumber || '').replace(/[^0-9]/g, '');
+                    const commandPhone = senderAlt?.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+                    if (isGroup || (!msg.key.fromMe && (!ownerPhone || commandPhone !== ownerPhone))) return;
+                    const providers = process.env.MEDIAFUSION_MANIFEST_URL?.trim().toLowerCase() === 'off'
+                        ? 'Torrentio' : 'Torrentio, MediaFusion';
+                    let statusText;
+                    try {
+                        const status = await getProwlarrStatus();
+                        statusText = status.connected
+                            ? `Prowlarr connected • ${status.count} enabled torrent indexers in search scope.`
+                            : 'Prowlarr setup pending. Set PROWLARR_API_KEY in the bot environment.';
+                    } catch {
+                        statusText = 'Prowlarr connection failed. Check its URL, API key and VPS service.';
+                    }
+                    await sock.sendMessage(from, { text: `Search providers: ${providers}\n${statusText}` }, { quoted: msg });
                     return;
                 }
 
@@ -2810,12 +2831,13 @@ ${streamInfo.streamUrl}
                     }
 
                     // 2. Check download sources for movies or a specific series episode
-                    if (metaRes.success && metaRes.imdbId) {
+                    {
                         const type = isSeries ? 'series' : 'movie';
-                        const streamRes = await searchCinemaSources(metaRes.imdbId, type, season, episode);
+                        const metadata = { ...metaRes, title: metaRes.title || cleanQuery };
+                        const streamRes = await searchCinemaSources(metaRes.imdbId, type, season, episode, metadata);
 
                         if (streamRes.success && streamRes.streams && streamRes.streams.length > 0) {
-                            const qualityCard = createMovieQualityCard(metaRes, streamRes.streams);
+                            const qualityCard = createMovieQualityCard(metadata, streamRes.streams);
                             let menuKey = statusMsg.key;
                             try {
                                 await sock.sendMessage(from, { text: qualityCard, edit: statusMsg.key });
@@ -2825,10 +2847,10 @@ ${streamInfo.streamUrl}
                             }
 
                             saveUserSession(sender, {
-                                metadata: metaRes,
+                                metadata,
                                 isSeries,
                                 streams: streamRes.streams,
-                                title: isSeries ? `${metaRes.title} S0${season}E0${episode}` : metaRes.title,
+                                title: isSeries ? `${metadata.title} S${season}E${episode}` : metadata.title,
                                 menuMsgKey: menuKey
                             });
                             return;
