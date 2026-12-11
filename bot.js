@@ -2630,9 +2630,9 @@ ${streamInfo.streamUrl}
                     if (isGroup || (!msg.key.fromMe && (!ownerPhone || commandPhone !== ownerPhone))) return;
 
                     const reply = response => sock.sendMessage(from, { text: response }, { quoted: msg });
-                    const jidPair = query.match(/^([0-9]+(?:-[0-9]+)?@g\.us)\s*\|\s*([0-9]+(?:-[0-9]+)?@g\.us)$/);
+                    const jidPair = query.match(/^([0-9]+(?:-[0-9]+)?@g\.us)(?:\s*\|\s*|\s+)([0-9]+(?:-[0-9]+)?@g\.us)$/);
                     if (!jidPair) {
-                        await reply(`Private chat mein dono group JIDs dein.\nMisaal: ${prefix}frwdtoday 120363000000000111@g.us | 120363000000000222@g.us`);
+                        await reply(`Private chat mein source JID aur target JID dein. Beech mein space, nayi line, ya | use karein.\nMisaal: ${prefix}frwdtoday 120363000000000111@g.us | 120363000000000222@g.us`);
                         return;
                     }
                     const [, source, target] = jidPair;

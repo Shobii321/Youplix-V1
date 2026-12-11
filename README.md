@@ -83,7 +83,7 @@ Without an ID list, searches use the enabled torrent indexers in that Prowlarr i
 - `.fwd` / `.frwd` — Forward replied message to default target group.
 - `.fwd source` — Forward replied message to configured source group.
 - `.fwd <jid>` — Forward replied message to a specific destination JID.
-- `.frwdtoday <source@g.us> | <target@g.us>` — From the owner’s private chat, forward today’s recorded posters, videos, and documents in order. The day uses Pakistan time. Posts already forwarded to the target are skipped. `.fwdtoday` also works.
+- `.frwdtoday <source@g.us> | <target@g.us>` — From the owner’s private chat, forward today’s recorded posters, videos, and documents in order. Separate the two JIDs with a pipe, a space, or a new line. The day uses Pakistan time. Posts already forwarded to the target are skipped. `.fwdtoday` also works.
 - `.addroute <source_jid> <target_jid>` — Link source to target for auto-forwarding.
 - `.routes` — View active forwarding routes.
 - `.delroute <number>` — Delete a route by index.
