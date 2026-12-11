@@ -544,6 +544,26 @@ function resolveGroupJid(input) {
     return matched ? matched.id : null;
 }
 
+async function isDailyForwardOwner(sock, key, configuredNumber) {
+    if (key.fromMe) return true;
+    const ownerPhone = String(configuredNumber || '').replace(/[^0-9]/g, '');
+    if (!ownerPhone) return false;
+
+    const matchesPhone = jid => typeof jid === 'string' &&
+        jid.match(/^([0-9]+)(?::[0-9]+)?@s\.whatsapp\.net$/i)?.[1] === ownerPhone;
+    const identities = [key.remoteJid, key.remoteJidAlt, key.participantPn];
+    if (identities.some(matchesPhone)) return true;
+
+    const lid = identities.find(jid => typeof jid === 'string' && jid.endsWith('@lid'));
+    if (!lid) return false;
+    try {
+        const phoneJid = await sock.signalRepository?.lidMapping?.getPNForLID(lid);
+        return matchesPhone(phoneJid);
+    } catch {
+        return false;
+    }
+}
+
 function recordGroupDelivery(group, id, target) {
     try { dailyForwardArchive.markDelivered(group, id, target); } catch (error) {
         console.warn('[FWD TODAY ARCHIVE]', error.code || error.message);
@@ -2625,11 +2645,12 @@ ${streamInfo.streamUrl}
                 }
 
                 if (cmd === 'frwdtoday' || cmd === 'fwdtoday') {
-                    const ownerPhone = String(config.ownerNumber || '').replace(/[^0-9]/g, '');
-                    const commandPhone = senderAlt?.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-                    if (isGroup || (!msg.key.fromMe && (!ownerPhone || commandPhone !== ownerPhone))) return;
-
+                    if (isGroup) return;
                     const reply = response => sock.sendMessage(from, { text: response }, { quoted: msg });
+                    if (!(await isDailyForwardOwner(sock, msg.key, config.ownerNumber))) {
+                        await reply('Ye command bot ke owner ke liye hai. Bot wale number ki Message Yourself chat se try karein.');
+                        return;
+                    }
                     const jidPair = query.match(/^([0-9]+(?:-[0-9]+)?@g\.us)(?:\s*\|\s*|\s+)([0-9]+(?:-[0-9]+)?@g\.us)$/);
                     if (!jidPair) {
                         await reply(`Private chat mein source JID aur target JID dein. Beech mein space, nayi line, ya | use karein.\nMisaal: ${prefix}frwdtoday 120363000000000111@g.us | 120363000000000222@g.us`);
@@ -2641,7 +2662,15 @@ ${streamInfo.streamUrl}
                         return;
                     }
 
-                    const { date, entries } = dailyForwardArchive.list(source);
+                    let archive;
+                    try {
+                        archive = dailyForwardArchive.list(source);
+                    } catch (error) {
+                        console.warn('[FWD TODAY ARCHIVE]', error.code || error.message);
+                        await reply('Aaj ki posts ka record read nahi ho saka. VPS par bot logs check karein.');
+                        return;
+                    }
+                    const { date, entries } = archive;
                     if (!entries.length) {
                         await reply(`${date} (Pakistan time) ki koi poster, video ya document post is source se bot ke record mein nahi mili.`);
                         return;
