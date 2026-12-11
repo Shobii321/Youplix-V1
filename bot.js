@@ -17,6 +17,7 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 
 const { searchCinemeta, fetchTorrentioStreams, searchMovie } = require('./lib/tmdb');
+const { createDailyForwardArchive, decodePost } = require('./lib/daily_forward');
 const { downloadWithAria2, downloadAdultVideo, extractWithYtDlp, cleanupJobDir, splitLargeFile, findAllDownloadedVideos } = require('./lib/cinema_downloader');
 const { 
     saveUserSession, 
@@ -59,6 +60,7 @@ const { createClientManager } = require('./lib/clientManager');
 
 const botEnv = getBotEnvironment();
 ensureInstanceDirectories(botEnv);
+const dailyForwardArchive = createDailyForwardArchive(botEnv.databaseDir);
 
 const db = createDatabase(botEnv);
 setVipDatabase(db);
@@ -538,6 +540,12 @@ function resolveGroupJid(input) {
         (g.subject || '').toLowerCase().includes(clean.toLowerCase())
     );
     return matched ? matched.id : null;
+}
+
+function recordGroupDelivery(group, id, target) {
+    try { dailyForwardArchive.markDelivered(group, id, target); } catch (error) {
+        console.warn('[FWD TODAY ARCHIVE]', error.code || error.message);
+    }
 }
 
 function parseQuotedArgs(text) {
@@ -2588,6 +2596,63 @@ ${streamInfo.streamUrl}
                     return;
                 }
 
+                if (cmd === 'frwdtoday' || cmd === 'fwdtoday') {
+                    const ownerPhone = String(config.ownerNumber || '').replace(/[^0-9]/g, '');
+                    const commandPhone = senderAlt?.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+                    if (isGroup || (!msg.key.fromMe && (!ownerPhone || commandPhone !== ownerPhone))) return;
+
+                    const reply = response => sock.sendMessage(from, { text: response }, { quoted: msg });
+                    const jidPair = query.match(/^([0-9]+(?:-[0-9]+)?@g\.us)\s*\|\s*([0-9]+(?:-[0-9]+)?@g\.us)$/);
+                    if (!jidPair) {
+                        await reply(`Private chat mein dono group JIDs dein.\nMisaal: ${prefix}frwdtoday 120363000000000111@g.us | 120363000000000222@g.us`);
+                        return;
+                    }
+                    const [, source, target] = jidPair;
+                    if (source === target) {
+                        await reply('Source aur target alag groups hone chahiye.');
+                        return;
+                    }
+
+                    const { date, entries } = dailyForwardArchive.list(source);
+                    if (!entries.length) {
+                        await reply(`${date} (Pakistan time) ki koi poster, video ya document post is source se bot ke record mein nahi mili.`);
+                        return;
+                    }
+                    const targetLabel = groupCache[target]?.subject || target;
+                    const pending = entries.filter(entry => !dailyForwardArchive.wasDelivered(source, entry.id, target));
+                    if (!pending.length) {
+                        await reply(`Aaj ki ${entries.length} media posts ${targetLabel} ko pehle bheji ja chuki hain.`);
+                        return;
+                    }
+                    await reply(`${pending.length} posts ${targetLabel} ko bhejne ke liye queue mein hain.`);
+                    await enqueueForward(async () => {
+                        let sent = 0;
+                        let failed = 0;
+                        let skipped = entries.length - pending.length;
+                        for (const entry of pending) {
+                            if (!dailyForwardArchive.hasPost(entry) || dailyForwardArchive.wasDelivered(source, entry.id, target)) {
+                                skipped++;
+                                continue;
+                            }
+                            if (!isConnectedOpen) {
+                                failed = entries.length - sent - skipped;
+                                break;
+                            }
+                            try {
+                                await forwardWithoutDownload(sock, decodePost(entry), target, config.customFooter, true, config.blockedList, { forwardQuoted: false });
+                                recordGroupDelivery(source, entry.id, target);
+                                sent++;
+                            } catch (error) {
+                                failed++;
+                                console.warn('[FWD TODAY SEND]', error.code || error.message);
+                            }
+                            await delay(1500);
+                        }
+                        await reply(`Aaj ki posts → ${targetLabel}\nSent: ${sent} • Skipped: ${skipped} • Pending/failed: ${failed}`);
+                    });
+                    return;
+                }
+
                 if (cmd === 'fwd' || cmd === 'forward' || cmd === 'frwd' || cmd === 'send') {
                     if (!isQuoted) {
                         await sock.sendMessage(from, {
@@ -2628,6 +2693,7 @@ ${streamInfo.streamUrl}
                     for (const tJid of targetJidList) {
                         try {
                             await forwardWithoutDownload(sock, msg, tJid, config.customFooter, true, config.blockedList);
+                            recordGroupDelivery(contextInfo?.remoteJid || from, contextInfo?.stanzaId, tJid);
                             successCount++;
                         } catch (err) {}
                     }
@@ -3359,6 +3425,7 @@ ${streamInfo.streamUrl}
                         for (const targetJid of targetList) {
                             try {
                                 const sendRes = await forwardWithoutDownload(sock, msg, targetJid, config.customFooter, false, config.blockedList);
+                                recordGroupDelivery(from, msg.key.id, targetJid);
                                 if (sendRes?.key?.id) {
                                     forwardedMessageIds.add(sendRes.key.id);
                                     setTimeout(() => forwardedMessageIds.delete(sendRes.key.id), 120000);
@@ -3381,10 +3448,21 @@ ${streamInfo.streamUrl}
         }
     }
 
+    sock.ev.on('messages.delete', event => {
+        try {
+            for (const key of event.keys || []) dailyForwardArchive.remove(key);
+        } catch (error) {
+            console.warn('[FWD TODAY ARCHIVE]', error.code || error.message);
+        }
+    });
+
     sock.ev.on('messages.upsert', ({ messages }) => {
         if (!messages || messages.length === 0) return;
         for (const msg of messages) {
             if (!msg.message) continue;
+            try { dailyForwardArchive.capture(msg); } catch (error) {
+                console.warn('[FWD TODAY ARCHIVE]', error.code || error.message);
+            }
             // Run each incoming message/command independently so long downloads never freeze other commands!
             handleIncomingMessage(msg).catch((err) => {
                 console.error(`❌ [UPSERT DISPATCH ERROR]:`, err?.message || err);

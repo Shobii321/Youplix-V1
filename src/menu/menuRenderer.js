@@ -125,6 +125,9 @@ function renderForwardingPage(prefix = '.') {
 • \`${prefix}fwd source\`
   Forward replied media to configured source
 
+• \`${prefix}frwdtoday <Source JID> | <Target JID>\`
+  Private chat only. Forward today’s recorded posters, videos and documents
+
 • \`${prefix}fwd <group_jid>\`
   Forward replied media to specific destination
 
