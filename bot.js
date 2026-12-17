@@ -2306,8 +2306,19 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                         await sock.sendMessage(from, {
                             text: '🔎 Online playback source search ho rahi hai...'
                         }, { quoted: msg });
+                        const controller = new AbortController();
+                        let timer;
                         try {
-                            const result = await searchMovieWebsite('', query);
+                            const deadline = new Promise((_, reject) => {
+                                timer = setTimeout(() => {
+                                    controller.abort();
+                                    reject(new Error('Watch search timed out'));
+                                }, 30000);
+                            });
+                            const result = await Promise.race([
+                                searchMovieWebsite('', query, { signal: controller.signal }),
+                                deadline
+                            ]);
                             const url = result.success && result.directUrl
                                 ? new URL(result.directUrl)
                                 : null;
@@ -2323,8 +2334,12 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                             }, { quoted: msg });
                         } catch {
                             await sock.sendMessage(from, {
-                                text: 'Online playback source lookup complete nahi ho saka.'
+                                text: controller.signal.aborted
+                                    ? '30 seconds mein playable link nahi mila.'
+                                    : 'Online playback source lookup complete nahi ho saka.'
                             }, { quoted: msg });
+                        } finally {
+                            clearTimeout(timer);
                         }
                         return;
                     }
