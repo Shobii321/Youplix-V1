@@ -511,6 +511,7 @@ webServer.listen(PORT, () => {
 
 let groupCache = {};
 const forwardedMessageIds = new Set();
+const pendingAutoForwards = new Set();
 
 async function refreshGroupCache(sock) {
     try {
@@ -3474,16 +3475,25 @@ ${streamInfo.streamUrl}
             }
 
             if (matchedTargets.size > 0) {
-                const targetList = Array.from(matchedTargets);
+                if (!msg.key.id) return;
+                const targetList = [];
+                for (const target of matchedTargets) {
+                    const deliveryKey = JSON.stringify([from, msg.key.id, target]);
+                    if (pendingAutoForwards.has(deliveryKey)) continue;
+                    pendingAutoForwards.add(deliveryKey);
+                    targetList.push({ target, deliveryKey });
+                }
+                if (!targetList.length) return;
                 enqueueForward(async () => {
                     try {
                         const groupName = groupCache[from]?.subject || 'Source Group';
                         console.log(`⚡ [AUTO-FORWARD TRIGGERED] Post in "${groupName}" (${from}) -> ${targetList.length} target(s)`);
 
-                        for (const targetJid of targetList) {
+                        for (const { target: targetJid, deliveryKey } of targetList) {
                             try {
                                 const sendRes = await forwardWithoutDownload(sock, msg, targetJid, config.customFooter, false, config.blockedList);
                                 recordGroupDelivery(from, msg.key.id, targetJid);
+                                setTimeout(() => pendingAutoForwards.delete(deliveryKey), 600000).unref();
                                 if (sendRes?.key?.id) {
                                     forwardedMessageIds.add(sendRes.key.id);
                                     setTimeout(() => forwardedMessageIds.delete(sendRes.key.id), 120000);
@@ -3491,6 +3501,7 @@ ${streamInfo.streamUrl}
                                 const tgtName = groupCache[targetJid]?.subject || 'Target';
                                 console.log(`✅ [SUCCESS] Forwarded to "${tgtName}" (${targetJid})`);
                             } catch (forwardErr) {
+                                pendingAutoForwards.delete(deliveryKey);
                                 console.error(`❌ Forward error to ${targetJid}:`, forwardErr.message);
                             }
                             // Anti-spam pacing delay between forwards to keep WhatsApp sessions safe from 401 unlink
