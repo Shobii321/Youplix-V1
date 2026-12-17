@@ -44,7 +44,7 @@ const {
 } = require('./lib/menu');
 const { searchAdultVideos, searchAdultAndVega } = require('./lib/movie_scrapers');
 const { askGemini, identifyPoster } = require('./lib/ai');
-const { downloadMedia, downloadYouTube, downloadMovieWebFile, search1337x, formatBytes } = require('./lib/downloader');
+const { downloadMedia, downloadYouTube, downloadMovieWebFile, searchMovieWebsite, search1337x, formatBytes } = require('./lib/downloader');
 const { formatJid, forwardWithoutDownload } = require('./lib/forwarder');
 const { isSpamOnly, containsBlockedContent, cleanCaption, POSTER_FOOTER } = require('./lib/cleaner');
 const { registerStream, handleStreamHttp } = require('./lib/streamer');
@@ -2302,6 +2302,32 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                 }
 
                 if (cmd === 'stream' || cmd === 'playlink' || cmd === 'watch') {
+                    if (query && (cmd === 'watch' || cmd === 'stream')) {
+                        await sock.sendMessage(from, {
+                            text: '🔎 Online playback source search ho rahi hai...'
+                        }, { quoted: msg });
+                        try {
+                            const result = await searchMovieWebsite('', query);
+                            const url = result.success && result.directUrl
+                                ? new URL(result.directUrl)
+                                : null;
+                            if (!url || url.protocol !== 'https:' || url.username || url.password ||
+                                !/\.(mp4|webm|m3u8|mpd)$/i.test(url.pathname)) {
+                                await sock.sendMessage(from, {
+                                    text: 'Is title ka browser-playable stream connected sources mein nahi mila.'
+                                }, { quoted: msg });
+                                return;
+                            }
+                            await sock.sendMessage(from, {
+                                text: `▶️ *${result.title || query}*\nTap to open playback:\n${url.href}`
+                            }, { quoted: msg });
+                        } catch {
+                            await sock.sendMessage(from, {
+                                text: 'Online playback source lookup complete nahi ho saka.'
+                            }, { quoted: msg });
+                        }
+                        return;
+                    }
                     if (!isQuoted) {
                         await sock.sendMessage(from, {
                             text: `⚠️ *Reply Required!*\n\nJis Video ya Document file ka stream link chahiye, usko *Reply (Quote)* karein aur likhein: \`${prefix}stream\``
