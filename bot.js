@@ -904,6 +904,11 @@ async function startBot() {
                 console.log(`📩 [CMD ${botEnv.botName}]: ${usedPrefix}${cmd} from ${from}`);
             }
 
+            if (isCommand && (cmd === 'ping' || cmd === 'speed')) {
+                await sock.sendMessage(from, { text: `🏓 *Pong!*\n👑 *Bot:* Youplix VIP Engine (${botEnv.botName})` });
+                return;
+            }
+
             const contextInfo = msg.message?.extendedTextMessage?.contextInfo ||
                                 msg.message?.imageMessage?.contextInfo ||
                                 msg.message?.videoMessage?.contextInfo ||
@@ -1502,16 +1507,6 @@ async function startBot() {
                         statusText = 'Prowlarr connection failed. Check its URL, API key and VPS service.';
                     }
                     await sock.sendMessage(from, { text: `Search providers: ${providers}\n${statusText}` }, { quoted: msg });
-                    return;
-                }
-
-                if (cmd === 'ping' || cmd === 'speed') {
-                    const startTime = Date.now();
-                    await sock.sendMessage(from, { text: '🏓 _Pinging..._' }, { quoted: msg });
-                    const latency = Date.now() - startTime;
-                    await sock.sendMessage(from, {
-                        text: `🏓 *Pong!*\n⚡ *Response Speed:* \`${latency}ms\`\n👑 *Bot:* Youplix VIP Engine (${botEnv.botName})\n🛠️ *Created By:* Shobii`
-                    }, { quoted: msg });
                     return;
                 }
 
