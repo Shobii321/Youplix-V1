@@ -44,7 +44,7 @@ const {
 } = require('./lib/menu');
 const { searchAdultVideos, searchAdultAndVega } = require('./lib/movie_scrapers');
 const { askGemini, identifyPoster } = require('./lib/ai');
-const { downloadMedia, downloadYouTube, downloadMovieWebFile, searchMovieWebsite, search1337x, formatBytes } = require('./lib/downloader');
+const { downloadMedia, downloadYouTube, downloadMovieWebFile, searchMovieWebsite, findDesiCinemaWatchPage, search1337x, formatBytes } = require('./lib/downloader');
 const { formatJid, forwardWithoutDownload } = require('./lib/forwarder');
 const { isSpamOnly, containsBlockedContent, cleanCaption, POSTER_FOOTER } = require('./lib/cleaner');
 const { registerStream, handleStreamHttp } = require('./lib/streamer');
@@ -2332,10 +2332,20 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                                 if (source.success && acceptUrl(source.directUrl)) return source;
                                 throw new Error('No browser video from provider');
                             });
+                            attempts.push(findDesiCinemaWatchPage(query, controller.signal).then(page => {
+                                if (!page) throw new Error('No matching watch page');
+                                return page;
+                            }));
                             const result = await Promise.race([
                                 Promise.any(attempts).catch(() => ({ success: false })),
                                 deadline
                             ]);
+                            if (result.watchPage) {
+                                await sock.sendMessage(from, {
+                                    text: `▶️ *${result.title}*\nWatch on DesiCinema:\n${result.watchPage}`
+                                }, { quoted: msg });
+                                return;
+                            }
                             const url = result.success && result.directUrl
                                 ? new URL(result.directUrl)
                                 : null;
