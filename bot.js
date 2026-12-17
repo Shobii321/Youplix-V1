@@ -512,6 +512,7 @@ webServer.listen(PORT, () => {
 let groupCache = {};
 const forwardedMessageIds = new Set();
 const pendingAutoForwards = new Set();
+let movieDeliveryQueue = Promise.resolve();
 
 async function refreshGroupCache(sock) {
     try {
@@ -1339,6 +1340,10 @@ async function startBot() {
                     progressMsgKey = p?.key;
                 }
 
+                const previousDelivery = movieDeliveryQueue;
+                let finishDelivery;
+                movieDeliveryQueue = new Promise(resolve => { finishDelivery = resolve; });
+                await previousDelivery;
                 try {
                     const onProgress = createThrottledProgressEditor(sock, from, () => progressMsgKey, cleanTitle, stream.quality, { logAria2: true });
 
@@ -1445,8 +1450,11 @@ async function startBot() {
 
                     await sock.sendMessage(from, { text: `❌ Download Error: ${err.message}\n💡 _Tip: Try direct web command: \`.10starhd ${cleanTitle}\`_` }, { quoted: msg });
                 } finally {
-                    // ZERO-DISK-LEAK: Clean up temp directory immediately
-                    cleanupJobDir(jobDir);
+                    try {
+                        cleanupJobDir(jobDir);
+                    } finally {
+                        finishDelivery();
+                    }
                 }
                 return;
             }
