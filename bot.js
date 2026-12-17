@@ -872,7 +872,7 @@ async function startBot() {
         });
     }
 
-    async function handleIncomingMessage(msg) {
+    async function handleIncomingMessage(msg, upsertType) {
         const sock = getLiveSock();
         try {
             if (!msg.message) return;
@@ -3421,6 +3421,7 @@ ${streamInfo.streamUrl}
             }
 
             if (isCommand) return;
+            if (upsertType && upsertType !== 'notify') return;
             if (forwardedMessageIds.has(msg.key.id)) return;
 
             let rawMsg = msg.message;
@@ -3474,7 +3475,8 @@ ${streamInfo.streamUrl}
                 const targetList = [];
                 for (const target of matchedTargets) {
                     const deliveryKey = JSON.stringify([from, msg.key.id, target]);
-                    if (pendingAutoForwards.has(deliveryKey)) continue;
+                    if (pendingAutoForwards.has(deliveryKey) ||
+                        dailyForwardArchive.wasDelivered(from, msg.key.id, target)) continue;
                     pendingAutoForwards.add(deliveryKey);
                     targetList.push({ target, deliveryKey });
                 }
@@ -3520,7 +3522,7 @@ ${streamInfo.streamUrl}
         }
     });
 
-    sock.ev.on('messages.upsert', ({ messages }) => {
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
         if (!messages || messages.length === 0) return;
         for (const msg of messages) {
             if (!msg.message) continue;
@@ -3528,7 +3530,7 @@ ${streamInfo.streamUrl}
                 console.warn('[FWD TODAY ARCHIVE]', error.code || error.message);
             }
             // Run each incoming message/command independently so long downloads never freeze other commands!
-            handleIncomingMessage(msg).catch((err) => {
+            handleIncomingMessage(msg, type).catch((err) => {
                 console.error(`❌ [UPSERT DISPATCH ERROR]:`, err?.message || err);
             });
         }
