@@ -2315,8 +2315,25 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                                     reject(new Error('Watch search timed out'));
                                 }, 30000);
                             });
+                            const acceptUrl = candidate => {
+                                try {
+                                    const parsed = new URL(candidate);
+                                    return parsed.protocol === 'https:' && !parsed.username &&
+                                        !parsed.password && /\.(mp4|webm)$/i.test(parsed.pathname);
+                                } catch {
+                                    return false;
+                                }
+                            };
+                            const providers = ['10starhd', 'vegamovies', 'hdhub4u', 'desicinema'];
+                            const attempts = providers.map(async provider => {
+                                const source = await searchMovieWebsite(provider, query, {
+                                    signal: controller.signal, acceptUrl
+                                });
+                                if (source.success && acceptUrl(source.directUrl)) return source;
+                                throw new Error('No browser video from provider');
+                            });
                             const result = await Promise.race([
-                                searchMovieWebsite('', query, { signal: controller.signal }),
+                                Promise.any(attempts).catch(() => ({ success: false })),
                                 deadline
                             ]);
                             const url = result.success && result.directUrl
@@ -2340,6 +2357,7 @@ _Enjoy high-speed zero-buffer streaming & direct movie delivery with Youplix!_`;
                             }, { quoted: msg });
                         } finally {
                             clearTimeout(timer);
+                            controller.abort();
                         }
                         return;
                     }
